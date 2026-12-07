@@ -187,8 +187,8 @@ cv-gate/
 
 ## Phase Status
 
-- [x] **Phase 0** — Probes: self-test, isolation probe, guard hook, Stop hook
-- [x] **Phase 1** — Measure: HTML-aware extraction, grader calls, second opinion, receipts on two real CVs
-- [ ] **Phase 2** — Gate: human labels, eval report, activate `cutover_date`, fix rounds
-- [ ] **Phase 3** — Reader: page PNGs, reader facts, alignment map, evidence screenshot
-- [ ] **Phase 4** — Trigger: `cutover_date` update, `/cv-gate-learn` integration, escape capture
+- ✅ **Phase 0** — Probes: self-test, isolation probe, guard hook, Stop hook
+- ✅ **Phase 1** — Measure: HTML-aware extraction, grader calls, second opinion, receipts on two real CVs
+- ⬜ **Phase 2** — Gate: human labels, eval report, activate `cutover_date`, fix rounds
+- ⬜ **Phase 3** — Reader: page PNGs, reader facts, alignment map, evidence screenshot
+- ⬜ **Phase 4** — Trigger: `cutover_date` update, `/cv-gate-learn` integration, escape capture
