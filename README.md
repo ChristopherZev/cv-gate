@@ -12,7 +12,7 @@ Tailored CVs drift. A CV writer (human or model) selects and rewords claims from
 
 Existing provenance gates check whether a number exists *anywhere* in the source. They miss the noun the number was attached to. They miss ownership inflation. They miss completion inflation on in-progress work. And when the writer runs the check in the same session that produced the CV, they're grading their own work.
 
-**cv-gate solves this with architectural separation**: a fresh Claude process with no prior context, no tools, and a custom rubric grades every claim in the CV. An isolation probe on each run verifies the grader saw fewer than 500 input tokens — a leaked project context would add thousands.
+**cv-gate solves this with architectural separation**: a fresh Claude process with no prior context, no tools, and a custom rubric grades every claim in the CV. An isolation probe on each run verifies the grader's whole context (cached tokens included) is under 1,500 tokens and that the configured model served it. Leaked tools or project context add thousands, and the run stops with ERROR.
 
 ---
 
@@ -37,21 +37,120 @@ Each stage is a checkpoint. A failure exits with an outcome and writes evidence.
 | `PASS` | Receipt issued. All claims sourced. |
 | `FAIL` | A defect. Triggers fix rounds (up to 3). |
 | `OWNER CALL` | Graders disagree, or claim is genuinely arguable. Comes to the user once; answer saved as a rule. |
-| `ERROR` | Gate could not judge (timeout, isolation failed, model mismatch). Never passes. Never fixes. |
+| `ERROR` | Gate could not judge (isolation failed, model mismatch, CV unreadable, too few claims, grader error, attention check missed). Never passes. Never fixes. |
+
+---
+
+## Install in Your Project
+
+cv-gate is a standard Claude Code skill. It works with any CV workflow that produces a PDF (and ideally the HTML it was built from) next to a master CV in Markdown.
+
+### Requirements
+
+- [Claude Code](https://code.claude.com), a recent version whose `claude -p` supports `--safe-mode`, `--restricted` and `--tools` (tested with 2.1.337). The grader runs as an isolated `claude -p` call using your existing login. Each run makes Opus and Sonnet calls billed to your account.
+- Node.js 18+
+- Optional: `pdftotext` / `pdftoppm` (poppler) as PDF fallbacks and for page renders
+
+### 1. Add the skill
+
+Project-level (recommended — the gate is tied to one CV project):
+
+```bash
+git clone https://github.com/ChristopherZev/cv-gate .claude/skills/cv-gate
+npm install --prefix .claude/skills/cv-gate
+```
+
+Or user-level, for all projects: clone into `~/.claude/skills/cv-gate` instead. The guard hook checks both locations.
+
+### 2. Point it at your files
+
+The gate expects, relative to your project root:
+
+| What | Default | Required |
+|---|---|---|
+| Master CV (source of truth) | `cv.md` | yes |
+| Finished CVs | `output/cv-*.pdf` | yes |
+| HTML each PDF was built from | same folder as the PDF, `output/tmp/`, or `output/` | recommended |
+| Contact info for R2 | `config/profile.yml` (`email:`, `linkedin:`) | no |
+| CV HTML template for R6 | `templates/cv-template.html` | no |
+| Application tracker | `data/applications.md` | no |
+
+If your layout differs, copy the example config to your project root and edit it:
+
+```bash
+cp .claude/skills/cv-gate/.cv-gate.example.yml .cv-gate.yml
+```
+
+Every key is documented in [`.cv-gate.example.yml`](.cv-gate.example.yml). Keep project settings in `.cv-gate.yml`, not in the skill's `config.yml`, so you can update the skill with `git pull`.
+
+**Master CV format.** Any Markdown works for claim grading. The deterministic rules look for `#### Skills` (lines like `- **Category**: a, b, c`) and `#### Certifications` sections; if absent, those checks have nothing to compare and pass.
+
+### 3. Optional integrations
+
+- **Auto-fix rebuilds.** Set `regenerate_cmd` (e.g. `node generate-pdf.mjs {name}`) so fix rounds can rebuild the PDF after editing the HTML. Without it, the gate writes the fixed HTML and asks you to rebuild.
+- **Your own checks (R0).** Set `pipeline_gates` to ES modules exporting `checkVariant(cvText, cvMd)` and/or `checkLayout(cvHtml, cvMd)`, each returning `{ errors: [], warnings: [] }`. A configured module that fails to import is an error, never a silent skip.
+- **Stop hook.** To be reminded at the end of every turn when a CV has no receipt, add to `.claude/settings.local.json`:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/skills/cv-gate/scripts/cv-gate.mjs\" --hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+It does nothing until `cutover_date` (see [Measure Before You Gate](#measure-before-you-gate)). If a run crashes, the hook names the command to abort it; runs older than `run_timeout_minutes` are closed automatically.
+
+### 4. Verify
+
+```bash
+node .claude/skills/cv-gate/scripts/cv-gate.mjs --self-test   # fixtures, no model calls
+node .claude/skills/cv-gate/scripts/cv-gate.mjs --status      # finds your CVs?
+```
+
+Then in Claude Code: `/cv-gate`.
+
+### 5. Ignore gate output
+
+The gate writes receipts, evidence and run state containing your CV text. Add to your project's `.gitignore`:
+
+```
+output/evidence/
+data/cv-gate/
+```
 
 ---
 
 ## Commands
 
 ```bash
-/cv-gate                        # grade the newest CV produced by the pipeline
-/cv-gate <html | pdf>           # grade a specific file
+/cv-gate                        # grade the newest ungated CV
+/cv-gate <html | pdf | #num>    # grade a specific file
 /cv-gate <cv> report            # report only — no auto-fix (enforced for already-sent CVs)
 /cv-gate status                 # list CVs with no valid receipt
-/cv-gate-learn "<correction>"   # encode a correction as a permanent rule + fixture
-node scripts/cv-gate.mjs --self-test   # run all fixtures, no model calls
-node scripts/cv-gate.mjs --preflight   # list ungated CVs, verify self-test
 ```
+
+Direct script use (paths relative to the skill folder):
+
+```bash
+node scripts/cv-gate.mjs --run [cv.pdf] [--report-only]   # grade; exit 0 PASS · 1 FAIL · 2 OWNER CALL · 3 ERROR
+node scripts/cv-gate.mjs --status                         # list CVs and receipts
+node scripts/cv-gate.mjs --self-test                      # run all fixtures, no model calls
+node scripts/cv-gate.mjs --preflight                      # self-test + list ungated CVs (run on skill load)
+node scripts/cv-gate.mjs --abort                          # close a stuck run as ERROR
+node scripts/cv-gate.mjs --hook | --guard-check           # Stop hook / edit guard (called by Claude Code)
+```
+
+`/cv-gate-learn` (turn a correction into a permanent rule) is planned for Phase 4.
 
 ---
 
@@ -61,20 +160,20 @@ Rules run before the LLM grader. They are pure functions with regression fixture
 
 | Rule | What it checks |
 |---|---|
-| R0 | Re-runs the pipeline's own provenance and layout gates (read-only import) |
+| R0 | Optional: runs your pipeline's own checks from `pipeline_gates` (read-only import); skipped if none configured |
 | R1 | Skills section: no additions, renames, or moves vs. source. Certifications: every title in source's `#### Certifications` section. Education: source entries only. |
-| R2 | Contact row exactly matches `config/profile.yml` |
+| R2 | Email and LinkedIn from `profile_file` appear on the CV (skipped if no profile) |
 | R3 | Vocabulary diff: new acronym, digit-bearing, or mid-sentence capitalized term → must-judge |
 | R4 | "N+ years" clause adds no content word missing from source's tenure sentence |
 | R5 | A cadence word (weekly, monthly, quarterly) must be paired in source with the same forum |
-| R6 | Only CSS class names from the CV template (or the CV's own `<style>` block) used |
-| R7 | Learned rules from `data/cv-gate/learned-rules.json` |
+| R6 | Only CSS class names from `template_file` (or the CV's own `<style>` block) used |
+| R7 | Learned rules from `<data_dir>/learned-rules.json` |
 
 ---
 
 ## LLM Grader Design
 
-**Isolation is proven, not assumed.** Each run makes a one-line probe call with identical options and checks that the returned input token count is small (< 500). A leaked `CLAUDE.md` or project context would appear as thousands of extra tokens. Result and model ID go into the receipt.
+**Isolation is proven, not assumed.** Grader calls run `claude -p --safe-mode --restricted --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --system-prompt <rubric>` from an empty temp directory: no tools, MCP servers, skills, CLAUDE.md, settings or project files. Each run first makes a probe call with the same flags and checks the total context (input + cache-creation + cache-read tokens) is under `isolation_max_context_tokens` (1,500; the baseline is about 600) and that the configured model served it. Either check failing is an ERROR. Result and model ID go into the receipt.
 
 **What the grader sees:**
 - System: the rubric only
@@ -83,7 +182,7 @@ Rules run before the LLM grader. They are pure functions with regression fixture
 
 **Per-claim output:** cited lines with verbatim quotes; `supported` yes/no; one yes/no per inflation property (quantity, scope, role, completion, cadence, tenure, tool, attribution); `arguable` yes/no; one-line explanation; fix in source wording or "delete".
 
-**Planted claims.** The script mixes in mutated source sentences (number × 3) and verbatim source sentences at 10%. The grader is not told. A miss triggers one re-run of that batch; a repeated miss is an ERROR. Miss rate is logged in the receipt.
+**Planted claims.** The script mixes source lines into the claims at random positions, about 10% of the claim count: each verbatim line (must pass) is paired with a mutated copy (must fail: first number × 3 + 1, or an invented scope when the line has no number). The grader is not told. A miss rate above `max_miss_rate`, or no planted claim graded at all, is an ERROR. Miss rate is logged in the receipt.
 
 **Second opinion.** Sonnet 5.5 re-judges claims Opus failed or marked arguable. Both fail → FAIL. They disagree → OWNER CALL.
 
@@ -91,9 +190,9 @@ Rules run before the LLM grader. They are pure functions with regression fixture
 
 ## Fix Rounds
 
-Only findings the script can verify deterministically, or that both graders agree on, are auto-fixed: delete the claim or replace it with wording from the cited lines. The script then checks the diff — every changed sentence must be a deletion or built from cited-line words. The CV is regenerated with the unchanged pipeline command, and grading starts again from scratch. Three failed rounds → final failure recorded with a before/after diff.
+Only findings the script can verify deterministically, or that both graders agree on, are auto-fixed: delete the claim or replace it with wording from the cited lines. The script then checks the diff — every changed sentence must be a deletion or built from cited-line words. The CV is regenerated with your `regenerate_cmd`, and grading starts again from scratch. Three failed rounds → final failure recorded with a before/after diff.
 
-**Already-sent CVs are never touched.** Tracker row `Applied` or later → report-only mode, enforced in the script.
+**Already-sent CVs are never touched.** Tracker row `Applied` or later → report-only mode, enforced in the script. Before the first fix round the original HTML is saved to the evidence folder as `<name>.before-fix.html`. Placeholders in `regenerate_cmd` are shell-quoted.
 
 ---
 
@@ -102,11 +201,11 @@ Only findings the script can verify deterministically, or that both graders agre
 ```
 user corrects a claim
         ↓
-/cv-gate-learn "<correction>"
+/cv-gate-learn "<correction>"          (planned — Phase 4)
         ↓
 learn.mjs parses it, verifies the bad example fails and the good one passes
         ↓
-writes to data/cv-gate/learned-rules.json + a new regression fixture
+writes to <data_dir>/learned-rules.json + a new regression fixture
         ↓
 self-test now catches this class of error on every future run
 ```
@@ -117,19 +216,19 @@ The rubric states principles with examples. It does not accumulate incident patc
 
 ## Architecture Decisions
 
-**Why the builder can't grade itself.** A Claude session that wrote the CV has accumulated context — the system prompt framing the work as "tailored from source", the confirmed edits, the user's approval of intermediate steps. It has motivated reasoning. `--restricted` and a custom `--system-prompt` start the grader cold. `settingSources: []` (SDK path, when available) makes this explicit; the CLI path verifies it via token count.
+**Why the builder can't grade itself.** A Claude session that wrote the CV has accumulated context — the system prompt framing the work as "tailored from source", the confirmed edits, the user's approval of intermediate steps. It has motivated reasoning. The isolation flags and an empty working directory start the grader cold, and the probe verifies it via total token count.
 
 **Why corrections become code rules, not prompt additions.** A prompt patch exists only in the rubric string. It can't be tested in isolation, can't be bisected, and disappears if the prompt is rewritten. A code rule with a fixture fails deterministically when it regresses, runs in under 50ms, and survives prompt rewrites.
 
 **Why the Stop hook lives in `settings.local.json`.** A frontmatter hook doesn't exist until the skill is invoked — it can't trigger the skill. The Stop hook runs at every turn end and checks whether a CV written during this session has a receipt. `cutover_date` in `config.yml` gates this: the hook is a no-op until the grader has been calibrated against human labels.
 
-**Why the source is frozen during a run.** A motivated builder could edit `cv.md` to retroactively support a claim, then re-run the gate. The guard hook blocks edits to the source, skill folder, and evidence directory while a run is open. Receipt hashes catch shell writes that bypass the hook.
+**Why the source is frozen during a run.** A motivated builder could edit the master CV to retroactively support a claim, then re-run the gate. The guard hook blocks edits to the source, `.cv-gate.yml`, skill folder, and evidence directory while a run is open. Receipt hashes catch shell writes that bypass the hook.
 
 ---
 
 ## Measure Before You Gate
 
-The gate ships with `cutover_date: "2099-01-01"`. Auto-blocking activates only after:
+The gate ships with `cutover_date: "2099-01-01"`. Until that date every run is report-only (no auto-fix) and the Stop hook never blocks. Set it only after:
 
 1. ~40 human-confirmed labels (agree / disagree / arguable) on real grader output
 2. Precision, recall, and false-alarm rate measured on a held-out split
@@ -144,12 +243,13 @@ This prevents the gate from auto-fixing correct claims before calibration.
 
 | Component | Technology |
 |---|---|
-| Gate script | Node.js ESM, no external deps |
+| Gate script | Node.js 18+ ESM; one dependency (`pdfjs-dist`) |
 | PDF extraction | `pdfjs-dist` (local) → `pdftotext` → `strings` fallback |
-| Isolated grader | `claude -p --restricted --system-prompt` via `spawnSync` |
+| Isolated grader | `claude -p` with isolation flags, from an empty temp dir, via `spawnSync` |
 | PDF/page render | `pdftoppm` (optional; needed for S5 reader facts) |
 | Evidence output | JSON receipt + HTML claim ledger; sha256 via Node `crypto` |
-| Learned rules | `data/cv-gate/learned-rules.json` (outside skill; survives upgrades) |
+| Config | skill `config.yml` defaults, overridden by project `.cv-gate.yml` |
+| Learned rules | `<data_dir>/learned-rules.json` (outside skill; survives upgrades) |
 
 ---
 
@@ -158,10 +258,12 @@ This prevents the gate from auto-fixing correct claims before calibration.
 ```
 cv-gate/
   SKILL.md                 skill contract, guard hook declaration, preflight line
-  config.yml               pinned model IDs, cutover_date, limits
+  config.yml               defaults: pinned model IDs, cutover_date, limits, paths
+  .cv-gate.example.yml     per-project override template (copy to project root)
   package.json             pdfjs-dist only
   scripts/
     cv-gate.mjs            gate state machine (S0–S6), run lifecycle, fix rounds
+    paths.mjs              project root + config resolution, all read/write paths
     rules.mjs              deterministic rules R0–R7 + regression test runner
     grader.mjs             HTML-aware claim extraction + LLM grading
     model-call.mjs         isolated claude -p wrapper + isolation probe
@@ -187,8 +289,8 @@ cv-gate/
 
 ## Phase Status
 
-- ✅ **Phase 0** — Probes: self-test, isolation probe, guard hook, Stop hook
-- ✅ **Phase 1** — Measure: HTML-aware extraction, grader calls, second opinion, receipts on two real CVs
+- ⬜ **Phase 0** — Probes: self-test, isolation probe, guard hook, Stop hook
+- ⬜ **Phase 1** — Measure: HTML-aware extraction, grader calls, second opinion, receipts on two real CVs
 - ⬜ **Phase 2** — Gate: human labels, eval report, activate `cutover_date`, fix rounds
 - ⬜ **Phase 3** — Reader: page PNGs, reader facts, alignment map, evidence screenshot
 - ⬜ **Phase 4** — Trigger: `cutover_date` update, `/cv-gate-learn` integration, escape capture

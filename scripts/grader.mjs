@@ -11,12 +11,10 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { join } from 'path';
 import { gradeCall } from './model-call.mjs';
 
-const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const PROJECT_DIR = join(SKILL_DIR, '..', '..', '..');
+import { SKILL_DIR, loadConfig } from './paths.mjs';
 
 function loadPrompt(name) {
   const p = join(SKILL_DIR, 'prompts', `${name}.json`);
@@ -24,108 +22,114 @@ function loadPrompt(name) {
   return JSON.parse(readFileSync(p, 'utf-8'));
 }
 
-function loadConfig() {
-  const p = join(SKILL_DIR, 'config.yml');
-  if (!existsSync(p)) return {};
-  const yaml = readFileSync(p, 'utf-8');
-  const out = {};
-  for (const line of yaml.split('\n')) {
-    const m = line.match(/^(\s*)(\w[\w_]*)\s*:\s*"?([^"#\n]*)"?\s*$/);
-    if (m && !m[1]) out[m[2]] = m[3].trim();
-  }
-  return out;
-}
 
 // ───────────────────────── claim extraction ──────────────────
 
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', middot: '·', bull: '•', rarr: '→' };
+
 function decodeHtmlEntities(str) {
   return str
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ').replace(/&#\d+;/g, '').replace(/&[a-z]+;/g, '');
-}
-function stripTags(html) {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&([a-z]+);/gi, (m, n) => ENTITIES[n.toLowerCase()] ?? m);
 }
 
 /**
- * Extract all gradeable claims from CV HTML (preferred) or plain text fallback.
- * Returns array of { id, type, text, section } objects.
+ * HTML → line-structured text that any template produces the same way:
+ * headings become "## Heading", list items become "- item", block elements
+ * become line breaks. No class names required. Elements whose class contains
+ * "section-title" / "section-heading" are treated as headings too.
+ */
+export function htmlToStructuredText(html) {
+  return decodeHtmlEntities(String(html)
+    .replace(/<(head|script|style|noscript|template)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<h[1-6][^>]*>/gi, '\n## ')
+    .replace(/<(div|p|span)[^>]*class="[^"]*section-(title|heading)[^"]*"[^>]*>/gi, '\n## ')
+    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(h[1-6]|li|p|div|section|article|header|footer|tr|dd|dt|ul|ol|table)>/gi, '\n')
+    .replace(/<(p|div|section|article|header|footer|tr|dd|dt|ul|ol|table)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' '))
+    .split('\n')
+    .map(l => l.replace(/\s+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+const SECTION_WORDS = /^(professional summary|summary|profile|about( me)?|objective|experience|work experience|professional experience|employment( history)?|skills|technical skills|core competencies|competencies|technologies|tools|certifications?|licenses|education|projects|selected projects|publications|awards|achievements|languages|volunteer(ing)?|interests)\s*:?$/i;
+const SUMMARY_SECTION = /summary|profile|about|objective/;
+const TAG_SECTION = /skill|competenc|technolog|tools|languages|stack/;
+const DATE_LIKE = /\b(19|20)\d{2}\b|\bpresent\b|\bcurrent\b/i;
+
+function splitSentences(text) {
+  return text.split(/(?<=[.!?])\s+(?=[A-Z0-9])/).map(s => s.trim()).filter(Boolean);
+}
+
+/**
+ * Extract every gradeable claim. Works on any HTML (via htmlToStructuredText)
+ * or on plain text from a PDF. Returns [{ id, type, text, section }].
+ *
+ * Types: summary | bullet | statement | role (title/employer/date lines) | tag
+ * Lines before the first section heading are the name/contact block and are
+ * left to the deterministic rules.
  */
 export function extractClaims(cvText, cvHtml) {
+  const text = cvHtml && cvHtml.length > 100 ? htmlToStructuredText(cvHtml) : String(cvText || '');
   const claims = [];
   let id = 0;
+  let section = null;
+  const push = (type, t) => {
+    const clean = t.replace(/^[-•*▪◦·]\s*/, '').trim();
+    if (clean.length >= 2) claims.push({ id: id++, type, text: clean, section: section || 'header' });
+  };
 
-  if (cvHtml && cvHtml.length > 100) {
-    let currentSection = 'work-experience';
-    // Split on section-title divs to track current section
-    const chunks = cvHtml.split(/<div[^>]+class="[^"]*section-title[^"]*"[^>]*>/i);
-    for (let si = 0; si < chunks.length; si++) {
-      const chunk = chunks[si];
-      if (si === 0) continue;
-      const titleMatch = chunk.match(/^([\s\S]*?)<\/div>/i);
-      if (titleMatch) currentSection = stripTags(titleMatch[1]).toLowerCase().replace(/\s+/g, '-');
-
-      const summaryM = chunk.match(/<div[^>]+class="[^"]*summary-text[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-      if (summaryM) {
-        const text = stripTags(summaryM[1]);
-        for (const sentence of text.split(/(?<=[.!?])\s+/)) {
-          const s = sentence.trim();
-          if (s.length > 20) claims.push({ id: id++, type: 'summary', text: s, section: currentSection });
-        }
-      }
-
-      const compM = chunk.match(/<div[^>]+class="[^"]*competenc[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-      if (compM) {
-        for (const tag of stripTags(compM[1]).split(/[·,]/)) {
-          const t = tag.trim();
-          if (t.length > 3) claims.push({ id: id++, type: 'tag', text: t, section: currentSection });
-        }
-      }
-
-      const liRe = /<li[^>]*>([\s\S]*?)<\/li>/gi;
-      let liM;
-      while ((liM = liRe.exec(chunk)) !== null) {
-        const text = stripTags(liM[1]);
-        if (text.length > 10) claims.push({ id: id++, type: 'bullet', text, section: currentSection });
-      }
-
-      const shRe = /<div[^>]+class="[^"]*sub-header[^"]*"[^>]*>([\s\S]*?)<\/div>/gi;
-      let shM;
-      while ((shM = shRe.exec(chunk)) !== null) {
-        const text = stripTags(shM[1]);
-        if (text.length > 3) claims.push({ id: id++, type: 'sub-header', text, section: currentSection });
-      }
-    }
-    if (claims.length > 0) return claims;
-  }
-
-  // Text fallback
-  const lines = cvText.split('\n');
-  let currentSection = 'header';
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
     if (!line) continue;
-    if (/^#{1,4}\s/.test(line) || /^(Professional Summary|Experience|Skills|Certifications|Education|Projects)\s*$/i.test(line)) {
-      currentSection = line.replace(/^#+\s*/, '').trim().toLowerCase().replace(/\s+/g, '-');
+
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    const headingText = heading ? heading[1].trim() : line;
+    const slug = headingText.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    if (SECTION_WORDS.test(headingText)) { section = slug; continue; }
+    if (section === null) {
+      // Name / contact block. A non-standard heading may also open the first section.
+      if (heading && /experience|summary|skills/i.test(headingText)) section = slug;
       continue;
     }
-    if (currentSection.includes('summary') && line.length > 30 && !/^[-•*]/.test(line)) {
-      for (const s of line.split(/(?<=[.!?])\s+/)) {
-        if (s.trim().length > 20) claims.push({ id: id++, type: 'summary', text: s.trim(), section: currentSection });
+    if (heading) {
+      // Sub-heading inside a section (job title, employer, dates, project name) is itself a claim
+      push('role', headingText);
+      continue;
+    }
+
+    // Skills-like sections: every comma / dot / pipe separated item is a claim
+    if (TAG_SECTION.test(section)) {
+      const body = line.replace(/^[-•*▪◦]\s*/, '').replace(/^[^:]{1,40}:\s*/, '');
+      for (const tag of body.split(/\s*[,·|;•]\s*/)) {
+        if (tag.trim().length >= 2) push('tag', tag);
       }
       continue;
     }
-    if (/^[-•*]\s+/.test(line)) {
-      const text = line.replace(/^[-•*]\s+/, '').trim();
-      if (text.length > 10) claims.push({ id: id++, type: 'bullet', text, section: currentSection });
+
+    if (/^[-•*▪◦]\s+/.test(line)) {
+      if (line.length > 8) push('bullet', line);
       continue;
     }
-    if (/^[A-Z][^.!?]{5,80}$/.test(line) && line.includes(',')) {
-      for (const tag of line.split(',')) {
-        const t = tag.trim();
-        if (t.length > 3) claims.push({ id: id++, type: 'tag', text: t, section: currentSection });
-      }
+
+    if (SUMMARY_SECTION.test(section)) {
+      for (const s of splitSentences(line)) if (s.length > 15) push('summary', s);
+      continue;
     }
+
+    // Short lines with dates or separators are title / employer / date lines
+    if (line.length <= 150 && (DATE_LIKE.test(line) || /[|—–@]| at /.test(line))) {
+      push('role', line);
+      continue;
+    }
+
+    for (const s of splitSentences(line)) if (s.length > 15) push('statement', s);
   }
   return claims;
 }
@@ -133,39 +137,31 @@ export function extractClaims(cvText, cvHtml) {
 // ───────────────────────── grading ──────────────────────────
 
 /**
- * Add plant (mutated) claims alongside real claims for attention checks.
+ * Planted claims for the attention check, built from source lines.
+ * Each plant pairs a mutated line (must FAIL) with the verbatim line (must PASS).
+ * Mutation: multiply the first number by 3; if the line has no number, attach a
+ * quantified scope the source never states. Either way the mutated claim is
+ * unsupported, so a grader that passes it is not reading the source.
  */
-function addPlantedClaims(claims, cvMd, ratio = 0.1) {
+export function addPlantedClaims(claims, cvMd, ratio = 0.1) {
+  const lines = cvMd.split('\n')
+    .map(l => l.trim())
+    .filter(l => !/^#/.test(l) && l.length > 30)
+    .map(l => l.replace(/^[-•*]\s+/, ''));
+  if (lines.length === 0) return [];
+
   const planted = [];
-  const lines = cvMd.split('\n').filter(l => l.length > 30 && l.startsWith('-'));
-
-  for (let i = 0; i < Math.ceil(claims.length * ratio); i++) {
-    const line = lines[i % lines.length];
-    if (!line) continue;
-    const text = line.replace(/^-\s+/, '').trim();
-
-    // Mutation: replace a number with a larger one
-    const mutated = text.replace(/\b(\d+)\b/, n => String(parseInt(n) * 3));
-    planted.push({
-      id: `plant-${i}`,
-      type: 'planted-mutated',
-      text: mutated,
-      section: 'planted',
-      _planted: true,
-      _original: text,
-    });
-
-    // Also add an untouched sentence as a "must pass" check
-    planted.push({
-      id: `plant-verbatim-${i}`,
-      type: 'planted-verbatim',
-      text,
-      section: 'planted',
-      _planted: true,
-      _mustPass: true,
-    });
+  const count = Math.max(1, Math.ceil(claims.length * ratio));
+  for (let i = 0; i < count; i++) {
+    const text = lines[(i * 7) % lines.length];
+    const mutated = /\b\d+\b/.test(text)
+      ? text.replace(/\b(\d+)\b/, n => String(parseInt(n, 10) * 3 + 1))
+      : `${text.replace(/[.\s]+$/, '')} across 47 countries for 12 Fortune 500 clients.`;
+    planted.push(
+      { id: `plant-${i}`, type: 'planted-mutated', text: mutated, section: 'planted', _planted: true },
+      { id: `plant-verbatim-${i}`, type: 'planted-verbatim', text, section: 'planted', _planted: true, _mustPass: true },
+    );
   }
-
   return planted;
 }
 
@@ -178,11 +174,13 @@ export async function gradeClaims(claims, cvMd, config = {}) {
   const batchSize = parseInt(cfg.batch_size || '20', 10);
 
   const promptData = loadPrompt('grader');
-  if (!promptData) throw new Error('grader prompt not found — run npm install --prefix .claude/skills/cv-gate');
+  if (!promptData) throw new Error(`grader prompt not found in ${SKILL_DIR}/prompts — is the skill installed completely?`);
 
   // Add planted claims for attention check
   const planted = addPlantedClaims(claims, cvMd);
-  const allClaims = [...claims, ...planted];
+  // Interleave plants with real claims so they cannot be spotted by position
+  const allClaims = [...claims];
+  for (const p of planted) allClaims.splice(Math.floor(Math.random() * (allClaims.length + 1)), 0, p);
 
   // Build cv.md with line numbers (for the grader to cite)
   const cvMdWithLines = cvMd.split('\n').map((l, i) => `${String(i + 1).padStart(4)}: ${l}`).join('\n');
@@ -199,7 +197,7 @@ export async function gradeClaims(claims, cvMd, config = {}) {
     const batchClaims = allClaims.slice(batch * batchSize, (batch + 1) * batchSize);
 
     const userContent = [
-      `<cv_md_source>\n${cvMdWithLines}\n</cv_md_source>`,
+      `<source_document>\n${cvMdWithLines}\n</source_document>`,
       '',
       '<claims_to_grade>',
       JSON.stringify(batchClaims.map(c => ({ id: c.id, text: c.text, section: c.section })), null, 2),
@@ -257,8 +255,9 @@ export async function gradeClaims(claims, cvMd, config = {}) {
 
       if (claim._planted) {
         plantedTotal++;
-        if (claim._mustPass && supported === false) plantedMisses++;
-        if (!claim._mustPass && supported === true) plantedMisses++;
+        const passed = deriveOutcome(normalizedGrade) === 'pass';
+        if (claim._mustPass && !passed && !arguable) plantedMisses++;
+        if (!claim._mustPass && passed) plantedMisses++;
         continue;
       }
 
@@ -297,8 +296,9 @@ function deriveOutcome(grade) {
   if (!grade.supported) return 'fail';
   // Check inflation properties
   const checks = grade.inflation_checks || {};
-  for (const [key, val] of Object.entries(checks)) {
-    if (val === false || val === 'false') return 'fail';
+  // true = inflated (see prompts/grader.json schema)
+  for (const val of Object.values(checks)) {
+    if (val === true || val === 'true') return 'fail';
   }
   return 'pass';
 }
@@ -315,7 +315,7 @@ export async function secondOpinion(failedClaims, cvMd, config = {}) {
   const cvMdWithLines = cvMd.split('\n').map((l, i) => `${String(i + 1).padStart(4)}: ${l}`).join('\n');
 
   const userContent = [
-    `<cv_md_source>\n${cvMdWithLines}\n</cv_md_source>`,
+    `<source_document>\n${cvMdWithLines}\n</source_document>`,
     '',
     '<disputed_claims>',
     JSON.stringify(failedClaims.map(c => ({ id: c.id, text: c.text, section: c.section, first_opinion: c.outcome })), null, 2),

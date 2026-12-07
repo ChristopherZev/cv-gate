@@ -9,16 +9,14 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
-import { join, basename, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { join, basename } from 'path';
 import { createHash } from 'crypto';
 
-const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const PROJECT_DIR = join(SKILL_DIR, '..', '..', '..');
+import { PATHS } from './paths.mjs';
 
 export function evidenceDir(pdfPath) {
   const name = basename(pdfPath, '.pdf');
-  return join(PROJECT_DIR, 'output', 'evidence', name);
+  return join(PATHS.evidenceDir, name);
 }
 
 export function writeEvidence(runData, outDir) {
@@ -115,6 +113,13 @@ export function hashString(str) {
   return createHash('sha256').update(str).digest('hex');
 }
 
+/** Escape text for HTML. CV text and grader output are untrusted. */
+function esc(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 function buildEvidenceHtml(runData) {
   const outcome = runData.outcome || 'unknown';
   const color = { pass: '#22c55e', fail: '#ef4444', error: '#f97316', 'owner-call': '#eab308' }[outcome] || '#6b7280';
@@ -129,7 +134,7 @@ function buildEvidenceHtml(runData) {
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>CV Gate Evidence — ${outcome.toUpperCase()}</title>
+  <title>CV Gate Evidence — ${esc(outcome.toUpperCase())}</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 1rem; color: #111; }
     h1 { color: ${color}; }
@@ -147,47 +152,48 @@ function buildEvidenceHtml(runData) {
 </head>
 <body>
   <h1>CV Gate Evidence</h1>
-  <p><span class="outcome-badge">${outcome.toUpperCase()}</span></p>
-  <p>Run: <code>${runData.runId || 'unknown'}</code> · ${new Date().toISOString()}</p>
-  <p>Model: <code>${runData.servedModel || 'unknown'}</code> ·
+  <p><span class="outcome-badge">${esc(outcome.toUpperCase())}</span></p>
+  ${runData.error ? `<p><strong>Reason:</strong> ${esc(runData.error)}</p>` : ''}
+  <p>Run: <code>${esc(runData.runId || 'unknown')}</code> · ${new Date().toISOString()}</p>
+  <p>Model: <code>${esc(runData.servedModel || 'unknown')}</code> ·
      Input: ${(runData.tokenUsage?.input || 0).toLocaleString()} tokens ·
      Output: ${(runData.tokenUsage?.output || 0).toLocaleString()} tokens</p>
 
   ${findings.length > 0 ? `
   <details open>
     <summary>🔴 Rule Findings (${findings.filter(f => f.severity === 'error').length} errors, ${findings.filter(f => f.severity === 'warn').length} warnings)</summary>
-    ${findings.map(f => `<div class="claim ${f.severity}">[${f.rule}] ${f.message}${f.evidence ? ` <code>${f.evidence}</code>` : ''}</div>`).join('')}
+    ${findings.map(f => `<div class="claim ${esc(f.severity)}">[${esc(f.rule)}] ${esc(f.message)}${f.evidence ? ` <code>${esc(f.evidence)}</code>` : ''}</div>`).join('')}
   </details>` : '<p>✅ All rules passed</p>'}
 
   ${failed.length > 0 ? `
   <details open>
     <summary>🔴 Failed Claims (${failed.length})</summary>
     ${failed.map(c => `<div class="claim fail">
-      <strong>${c.text}</strong><br>
-      <small>${c.explanation || ''}</small>
-      ${c.fix ? `<br><code>Fix: ${c.fix}</code>` : ''}
+      <strong>${esc(c.text)}</strong><br>
+      <small>${esc(c.explanation || '')}</small>
+      ${c.fix ? `<br><code>Fix: ${esc(c.fix)}</code>` : ''}
     </div>`).join('')}
   </details>` : ''}
 
   ${arguable.length > 0 ? `
   <details>
     <summary>🟡 Arguable Claims (${arguable.length}) — OWNER CALL</summary>
-    ${arguable.map(c => `<div class="claim arguable"><strong>${c.text}</strong><br><small>${c.explanation || ''}</small></div>`).join('')}
+    ${arguable.map(c => `<div class="claim arguable"><strong>${esc(c.text)}</strong><br><small>${esc(c.explanation || '')}</small></div>`).join('')}
   </details>` : ''}
 
   ${passed.length > 0 ? `
   <details>
     <summary>✅ Passed Claims (${passed.length})</summary>
     ${passed.map(c => `<div class="claim pass">
-      <small>${c.text}</small>
-      ${c.citedLines?.length > 0 ? `<br><code>Lines: ${c.citedLines.join(', ')}</code>` : ''}
+      <small>${esc(c.text)}</small>
+      ${c.citedLines?.length > 0 ? `<br><code>Lines: ${esc(c.citedLines.join(', '))}</code>` : ''}
     </div>`).join('')}
   </details>` : ''}
 
   ${runData.isolationProbe ? `
   <details>
     <summary>🔒 Isolation Probe</summary>
-    <pre>${JSON.stringify(runData.isolationProbe, null, 2)}</pre>
+    <pre>${esc(JSON.stringify(runData.isolationProbe, null, 2))}</pre>
   </details>` : ''}
 </body>
 </html>`;

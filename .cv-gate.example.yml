@@ -1,0 +1,39 @@
+# Copy to your project root as `.cv-gate.yml` and edit.
+# Paths are relative to the project root. Only set what differs from the defaults
+# in the skill's config.yml. Flat `key: value` lines only.
+
+# Your master CV — the single source of truth every claim is graded against.
+source_file: "cv.md"
+
+# Where finished CVs live. The gate looks for <cv_prefix>*.pdf here.
+output_dir: "output"
+cv_prefix: "cv-"
+
+# Where to find the HTML each PDF was built from (comma-separated).
+# The PDF's own folder is always searched first.
+html_dirs: "output/tmp,output"
+
+# Gate outputs: receipts and evidence per CV, plus run state and learned rules.
+evidence_dir: "output/evidence"
+data_dir: "data/cv-gate"
+
+# Optional inputs — rules that need a missing file are skipped.
+profile_file: "config/profile.yml"          # R2: email / linkedin must appear on the CV
+template_file: "templates/cv-template.html"  # R6: allowed CSS classes
+tracker_file: "data/applications.md"         # Applied+ rows → report-only mode
+jds_dir: "jds"                               # job descriptions for reader facts
+
+# Optional: your own checks, run as rule R0. Comma-separated ES modules exporting
+# any of checkVariant(cvText, cvMd), htmlToText(html), checkLayout(cvHtml, cvMd).
+pipeline_gates: ""
+
+# Optional: command that rebuilds a PDF after an auto-fix edits the HTML.
+# Placeholders: {name} (file name without .pdf), {pdf}, {html}. They are
+# shell-quoted for you, so do not wrap them in quotes yourself.
+# Empty → the gate writes the fixed HTML and asks you to rebuild.
+regenerate_cmd: ""
+# regenerate_cmd: "node generate-pdf.mjs {name}"
+
+# Before this date: report-only (no auto-fix) and the Stop hook never blocks.
+# Set to today once the gate is calibrated on your CVs.
+cutover_date: "2099-01-01"

@@ -10,31 +10,33 @@
  *   --run [target]        Run full gate on a specific CV (or newest ungated)
  *   --run <path> --report-only  Report only, no fix rounds
  *   --status              List CVs with no valid receipt
+ *   --abort               Close a stuck open run as ERROR
  *   --check <pdf>         Alias for --run <pdf> --report-only
  */
 
 import {
   readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync, statSync, unlinkSync,
 } from 'fs';
-import { join, dirname, basename, extname } from 'path';
-import { fileURLToPath } from 'url';
+import { join, dirname, basename, extname, resolve, sep } from 'path';
 import { createHash } from 'crypto';
 
-const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const PROJECT_DIR = join(SKILL_DIR, '..', '..', '..');
+import {
+  SKILL_DIR, PROJECT_DIR, PATHS, CV_PREFIX, REGENERATE_CMD, loadConfig, rel,
+} from './paths.mjs';
 
-const OPEN_RUN_PATH = join(PROJECT_DIR, 'data', 'cv-gate', 'open-run.json');
-const CV_MD_PATH = join(PROJECT_DIR, 'cv.md');
-const OUTPUT_DIR = join(PROJECT_DIR, 'output');
-const EVIDENCE_DIR = join(PROJECT_DIR, 'output', 'evidence');
-const RUNS_DIR = join(PROJECT_DIR, 'data', 'cv-gate', 'runs');
+const OPEN_RUN_PATH = PATHS.openRun;
+const CV_MD_PATH = PATHS.source;
+const OUTPUT_DIR = PATHS.outputDir;
+const EVIDENCE_DIR = PATHS.evidenceDir;
+const RUNS_DIR = PATHS.runsDir;
 
 // Protected files during an open run
 const PROTECTED = [
   CV_MD_PATH,
-  join(PROJECT_DIR, 'config', 'profile.yml'),
+  PATHS.profile,
+  PATHS.projectConfig,
   SKILL_DIR,
-  join(PROJECT_DIR, 'data', 'cv-gate'),
+  PATHS.dataDir,
   EVIDENCE_DIR,
 ];
 
@@ -47,22 +49,33 @@ function hashString(s) {
   return createHash('sha256').update(s).digest('hex');
 }
 
-function loadConfig() {
-  const p = join(SKILL_DIR, 'config.yml');
-  if (!existsSync(p)) return {};
-  const yaml = readFileSync(p, 'utf-8');
-  const out = {};
-  for (const line of yaml.split('\n')) {
-    const m = line.match(/^(\s*)(\w[\w_]*)\s*:\s*"?([^"#\n]*)"?\s*$/);
-    if (m && !m[1]) out[m[2]] = m[3].trim();
-  }
-  return out;
+
+// Exit codes for --run: PASS 0 · FAIL 1 · OWNER CALL 2 · ERROR 3
+const EXIT = { pass: 0, fail: 1, 'owner-call': 2, error: 3 };
+
+function beforeCutover(config = loadConfig()) {
+  return new Date() < new Date(config.cutover_date || '2099-01-01');
+}
+
+function shellQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
 function readOpenRun() {
   if (!existsSync(OPEN_RUN_PATH)) return null;
   try { return JSON.parse(readFileSync(OPEN_RUN_PATH, 'utf-8')); }
   catch { return null; }
+}
+
+/** Close an open run that has outlived run_timeout_minutes (crash, kill, timeout). */
+function expireStaleRun() {
+  const run = readOpenRun();
+  if (!run) return null;
+  const limitMin = parseFloat(loadConfig().run_timeout_minutes || '30');
+  const ageMin = (Date.now() - new Date(run.opened_at || 0).getTime()) / 60000;
+  if (!(ageMin > limitMin)) return run;
+  closeRun('error', { error: `stale: open ${Math.round(ageMin)} min (limit ${limitMin})` });
+  return null;
 }
 
 function writeOpenRun(runData) {
@@ -87,26 +100,27 @@ function readReceipt(pdfPath) {
 }
 
 function isInteractiveCvName(name) {
-  // Interactive: cv-<company>-<role>.html/pdf
-  // Batch: cv-<number>-<company>-<role>.html/pdf
-  return /^cv-[a-z]/.test(name) && !/^cv-\d+/.test(name);
+  // Interactive: <prefix><company>-<role>.html/pdf
+  // Batch: <prefix><number>-<company>-<role>.html/pdf (skipped by the Stop hook)
+  if (!name.startsWith(CV_PREFIX)) return false;
+  return !/^\d/.test(name.slice(CV_PREFIX.length));
 }
 
 function findCvPdfs() {
   if (!existsSync(OUTPUT_DIR)) return [];
   return readdirSync(OUTPUT_DIR)
-    .filter(f => f.endsWith('.pdf') && f.startsWith('cv-'))
+    .filter(f => f.endsWith('.pdf') && f.startsWith(CV_PREFIX))
     .map(f => join(OUTPUT_DIR, f));
 }
 
 function findNewestCvHtml(pdfPath) {
   const name = basename(pdfPath, '.pdf');
+  const undated = name.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  // Exact name first, then without date suffix (cv-co-role.html vs cv-co-role-2026-12-07.pdf)
+  const dirs = [dirname(pdfPath), ...PATHS.htmlDirs];
   const candidates = [
-    join(OUTPUT_DIR, 'tmp', `${name}.html`),
-    join(OUTPUT_DIR, `${name}.html`),
-    // Also try without date suffix (e.g. cv-company-role.html vs cv-company-role-2026-12-07.pdf)
-    join(OUTPUT_DIR, `${name.replace(/-\d{4}-\d{2}-\d{2}$/, '')}.html`),
-    join(OUTPUT_DIR, 'tmp', `${name.replace(/-\d{4}-\d{2}-\d{2}$/, '')}.html`),
+    ...dirs.map(d => join(d, `${name}.html`)),
+    ...dirs.map(d => join(d, `${undated}.html`)),
   ];
   for (const p of candidates) {
     if (existsSync(p)) return p;
@@ -115,10 +129,10 @@ function findNewestCvHtml(pdfPath) {
 }
 
 function isTrackerApplied(pdfPath) {
-  const dataPath = join(PROJECT_DIR, 'data', 'applications.md');
-  if (!existsSync(dataPath)) return false;
+  const dataPath = PATHS.tracker;
+  if (!dataPath || !existsSync(dataPath)) return false;
   const name = basename(pdfPath, '.pdf');
-  const companySlug = name.replace(/^cv-/, '').replace(/-\d{4}.*$/, '');
+  const companySlug = name.slice(CV_PREFIX.length).replace(/-\d{4}.*$/, '');
   const data = readFileSync(dataPath, 'utf-8');
   // Look for the company in the tracker with an "Applied" or later status
   const statuses = ['Applied', 'Responded', 'Interview', 'Offer', 'Rejected', 'Declined', 'Withdrawn'];
@@ -143,7 +157,7 @@ async function runSelfTest() {
       'Certifications PMP Professional · Certified ScrumMaster (CSM)',
       '<div>PMP Professional · Certified ScrumMaster (CSM)</div>',
       '#### Certifications\n\nCertified ScrumMaster (CSM) · Product Management Certificate (PMC)\n',
-      { skipR6: true }
+      { isolated: true }
     );
     const r1 = findings.filter(f => f.rule === 'R1');
     if (r1.length === 0) {
@@ -153,24 +167,6 @@ async function runSelfTest() {
   } catch (err) {
     console.error(`❌ self-test: rules import failed: ${err.message}`);
     failed++;
-  }
-
-  // Test 2: Identity CV (verbatim cv.md extract) passes R2
-  if (existsSync(CV_MD_PATH)) {
-    try {
-      const { runAllRules } = await import('./rules.mjs');
-      const cvMd = readFileSync(CV_MD_PATH, 'utf-8');
-      const contactLine = cvMd.split('\n').slice(0, 5).join('\n');
-      const findings = runAllRules(contactLine, '', cvMd, { skipR6: true });
-      const r2Errors = findings.filter(f => f.rule === 'R2' && f.severity === 'error');
-      if (r2Errors.length > 0) {
-        console.error(`❌ self-test: identity text should not fail R2: ${r2Errors.map(f => f.message).join('; ')}`);
-        failed++;
-      }
-    } catch (err) {
-      console.error(`❌ self-test: identity test failed: ${err.message}`);
-      failed++;
-    }
   }
 
   // Test 3: Fixture tests
@@ -186,8 +182,9 @@ async function runSelfTest() {
         const findings = runAllRules(
           fixture.cvText || '',
           fixture.cvHtml || '',
-          fixture.cvMd || readFileSync(CV_MD_PATH, 'utf-8'),
-          { skipR6: true }
+          fixture.cvMd || '',
+          // Fixtures are pure: never read the project's profile, learned rules or pipeline gates
+          { isolated: true, profile: fixture.profile ?? {}, learnedRules: fixture.learnedRules ?? [] }
         );
 
         if (fixture.expectRule) {
@@ -216,11 +213,6 @@ async function runSelfTest() {
     }
   }
 
-  // Test 4: Receipt tamper detection
-  const tamperedReceipt = { outcome: 'pass', cv_pdf_hash: 'tampered' };
-  const tempPdf = join(PROJECT_DIR, 'output', 'cv-selftest-temp.pdf');
-  // No need to create actual file; just verify the detection logic exists
-
   if (failed === 0) {
     console.log(`✅ cv-gate self-test passed`);
   } else {
@@ -238,13 +230,13 @@ async function runPreflight() {
     process.exit(1);
   }
 
-  // 2. Check for open run from previous session
-  const openRun = readOpenRun();
+  // 2. Check for open run from previous session (stale runs are closed as ERROR)
+  const openRun = expireStaleRun();
   if (openRun) {
     // Verify source hasn't changed
     const currentCvMdHash = hashFile(CV_MD_PATH);
     if (currentCvMdHash !== openRun.cv_md_hash) {
-      console.error(`⛔ Source freeze violated: cv.md changed during open run ${openRun.run_id}. Run voided.`);
+      console.error(`⛔ Source freeze violated: ${basename(CV_MD_PATH)} changed during open run ${openRun.run_id}. Run voided.`);
       closeRun('error', { error: 'source-changed' });
     } else {
       console.log(`⚠️  Open run found: ${openRun.run_id} (${openRun.cv_path || 'unknown CV'}) — use /cv-gate to continue`);
@@ -273,31 +265,26 @@ function findUngatedCvs() {
 }
 
 async function runHookCheck() {
-  // Called by the Stop hook at end of turn
-  // Exit 2 (block) if: open run with no outcome, OR ungated interactive CV written this session
-  // Honours stop_hook_active (don't loop forever)
-  if (process.env.stop_hook_active === 'true') {
-    process.exit(0);
-  }
+  // Stop hook. Exit 2 (block) if a gate run is open or an interactive CV has no
+  // valid receipt. Does nothing before cutover_date, and never blocks twice in a
+  // row (stop_hook_active arrives in the hook's stdin JSON).
+  let input = '';
+  if (!process.stdin.isTTY) for await (const chunk of process.stdin) input += chunk;
+  let payload = {};
+  try { payload = JSON.parse(input || '{}'); } catch {}
+  if (payload.stop_hook_active === true || process.env.stop_hook_active === 'true') process.exit(0);
 
-  const openRun = readOpenRun();
+  if (beforeCutover()) process.exit(0);
+
+  const openRun = expireStaleRun();
   if (openRun) {
-    // Source freeze check
-    const currentCvMdHash = hashFile(CV_MD_PATH);
-    if (currentCvMdHash !== openRun.cv_md_hash) {
+    if (hashFile(CV_MD_PATH) !== openRun.cv_md_hash) {
       closeRun('error', { error: 'source-changed' });
-      process.stderr.write('CV Gate: open run voided because cv.md changed. Run /cv-gate to restart.');
-      process.exit(0); // Don't loop
+      process.stderr.write(`CV Gate: open run voided because ${basename(CV_MD_PATH)} changed. Run /cv-gate to restart.`);
+      process.exit(0);
     }
-    process.stderr.write(`CV Gate: a gate run is open (${openRun.run_id}). Use /cv-gate to complete it before continuing.`);
+    process.stderr.write(`CV Gate: a gate run is open (${openRun.run_id}). Finish it with /cv-gate, or abort it with: node "${SKILL_DIR}/scripts/cv-gate.mjs" --abort`);
     process.exit(2);
-  }
-
-  // Check cutover date
-  const config = loadConfig();
-  const cutover = new Date(config.cutover_date || '2099-01-01');
-  if (new Date() < cutover) {
-    process.exit(0); // Before cutover — don't block
   }
 
   const ungated = findUngatedCvs();
@@ -309,12 +296,19 @@ async function runHookCheck() {
   process.exit(0);
 }
 
+function runAbort() {
+  const run = readOpenRun();
+  if (!run) { console.log('No open gate run.'); return; }
+  closeRun('error', { error: 'aborted by user' });
+  console.log(`Aborted open run ${run.run_id} (recorded as ERROR).`);
+}
+
 async function runGuardCheck() {
   // Read stdin for the tool input JSON
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
 
-  const openRun = readOpenRun();
+  const openRun = expireStaleRun();
   if (!openRun) {
     process.exit(0); // No open run — allow
   }
@@ -325,9 +319,10 @@ async function runGuardCheck() {
   const filePath = toolInput?.tool_input?.file_path || toolInput?.file_path || '';
   if (!filePath) process.exit(0);
 
-  const absPath = filePath.startsWith('/') ? filePath : join(PROJECT_DIR, filePath);
+  const absPath = resolve(PROJECT_DIR, filePath);
 
-  const isProtected = PROTECTED.some(p => absPath.startsWith(p));
+  // Exact file or anything inside a protected directory (not mere name prefixes)
+  const isProtected = PROTECTED.some(p => p && (absPath === resolve(p) || absPath.startsWith(resolve(p) + sep)));
   if (isProtected) {
     // Also verify source hasn't already changed
     const currentCvMdHash = hashFile(CV_MD_PATH);
@@ -383,9 +378,14 @@ async function runGate(target, reportOnly = false) {
       pdfPath = target.replace(/\.html$/, '.pdf');
     } else if (/^\d+$/.test(target)) {
       // Find by tracker number
-      const match = findCvPdfs().find(p => basename(p).startsWith(`cv-${target}-`));
+      const match = findCvPdfs().find(p => basename(p).startsWith(`${CV_PREFIX}${target}-`));
       if (match) pdfPath = match;
     }
+  }
+
+  if (target && !pdfPath) {
+    console.error(`❌ CV not found: ${target}`);
+    process.exit(EXIT.error);
   }
 
   if (!pdfPath) {
@@ -397,8 +397,8 @@ async function runGate(target, reportOnly = false) {
   }
 
   if (!pdfPath || !existsSync(pdfPath)) {
-    console.error('❌ No CV found to gate. Run the pipeline first to generate a CV.');
-    process.exit(1);
+    console.error(`❌ No CV found to gate. Expected ${CV_PREFIX}*.pdf in ${rel(OUTPUT_DIR)}/ (set output_dir / cv_prefix in .cv-gate.yml).`);
+    process.exit(EXIT.error);
   }
 
   // Resolve HTML
@@ -407,6 +407,12 @@ async function runGate(target, reportOnly = false) {
   const name = basename(pdfPath, '.pdf');
   const evDir = join(EVIDENCE_DIR, name);
   if (!existsSync(evDir)) mkdirSync(evDir, { recursive: true });
+
+  // Auto-fix only after calibration
+  if (!reportOnly && beforeCutover(config)) {
+    console.log(`ℹ️  cutover_date (${config.cutover_date}) not reached — report-only mode, no auto-fix.`);
+    reportOnly = true;
+  }
 
   // Check tracker status
   const applied = isTrackerApplied(pdfPath);
@@ -418,6 +424,10 @@ async function runGate(target, reportOnly = false) {
   // Hash source files
   const cvPdfHash = hashFile(pdfPath);
   const cvHtmlHash = htmlPath ? hashFile(htmlPath) : null;
+  if (!existsSync(CV_MD_PATH)) {
+    console.error(`❌ Source document not found: ${rel(CV_MD_PATH)} (set source_file in .cv-gate.yml).`);
+    process.exit(EXIT.error);
+  }
   const cvMdHash = hashFile(CV_MD_PATH);
   const cvMd = existsSync(CV_MD_PATH) ? readFileSync(CV_MD_PATH, 'utf-8') : '';
 
@@ -445,16 +455,15 @@ async function runGate(target, reportOnly = false) {
     if (!selfTestOk) {
       closeRun('error', { error: 'self-test-failed' });
       console.error('❌ Gate aborted: self-test failed');
-      process.exit(1);
+      process.exit(EXIT.error);
     }
 
     const { probeIsolation } = await import('./model-call.mjs');
     const probe = await probeIsolation(config);
     if (!probe.ok) {
-      console.warn(`⚠️  Isolation probe warning: ${JSON.stringify(probe)}`);
-    } else {
-      console.log(`✅ Isolation probe: ${probe.inputTokens} input tokens, model: ${probe.model}, method: ${probe.method}`);
+      return finishError(`isolation probe failed: ${probe.error}`, evDir, runId, probe);
     }
+    console.log(`✅ Isolation probe: ${probe.contextTokens} context tokens (limit ${probe.limit}), model: ${probe.model}`);
 
     // ── S1: PDF/HTML pair check ──
     console.log('\nS1: PDF/HTML pair check…');
@@ -491,7 +500,8 @@ async function runGate(target, reportOnly = false) {
 
     const { runAllRules } = await import('./rules.mjs');
     const htmlContent = htmlPath && existsSync(htmlPath) ? readFileSync(htmlPath, 'utf-8') : '';
-    const rulesFindings = runAllRules(cvText, htmlContent, cvMd, { skipR6: !htmlPath });
+    // R6 needs both the CV's HTML and a template to compare against
+    const rulesFindings = runAllRules(cvText, htmlContent, cvMd, { skipR6: !htmlPath || !existsSync(PATHS.template) });
 
     const ruleErrors = rulesFindings.filter(f => f.severity === 'error');
     const ruleWarnings = rulesFindings.filter(f => f.severity === 'warn');
@@ -519,20 +529,27 @@ async function runGate(target, reportOnly = false) {
     const { extractClaims, gradeClaims, secondOpinion } = await import('./grader.mjs');
     const claims = extractClaims(cvText, htmlContent);
     console.log(`  ${claims.length} claims extracted`);
+    const minClaims = parseInt(config.min_claims || '5', 10);
+    if (claims.length < minClaims) {
+      return finishError(`only ${claims.length} claims extracted (min_claims ${minClaims}) — the CV could not be read; nothing was graded`, evDir, runId, probe);
+    }
 
     let gradeResult;
     try {
       gradeResult = await gradeClaims(claims, cvMd, config);
     } catch (err) {
-      closeRun('error', { error: `grader-failed: ${err.message}` });
-      console.error(`❌ Grader failed: ${err.message}`);
-      process.exit(1);
+      return finishError(`grader failed: ${err.message}`, evDir, runId, probe);
     }
 
+    const ungraded = gradeResult.ledger.filter(c => c.outcome === 'error');
+    if (ungraded.length > 0) {
+      return finishError(`${ungraded.length} claim(s) could not be graded: ${ungraded[0].error}`, evDir, runId, probe, gradeResult.ledger);
+    }
+    if (gradeResult.plantedTotal === 0) {
+      return finishError('attention check did not run (no planted claims were graded)', evDir, runId, probe, gradeResult.ledger);
+    }
     if (gradeResult.plantedMissRate > parseFloat(config.max_miss_rate || '0.2')) {
-      closeRun('error', { error: `planted-miss-rate-too-high: ${gradeResult.plantedMissRate}` });
-      console.error(`❌ Grader attention check failed (miss rate: ${(gradeResult.plantedMissRate * 100).toFixed(0)}%)`);
-      process.exit(1);
+      return finishError(`grader attention check failed (missed ${gradeResult.plantedMisses}/${gradeResult.plantedTotal} planted claims)`, evDir, runId, probe, gradeResult.ledger);
     }
 
     const failed = gradeResult.ledger.filter(c => c.outcome === 'fail');
@@ -578,7 +595,7 @@ async function runGate(target, reportOnly = false) {
       console.log('\nS5: Reader facts and alignment…');
       writeOpenRun({ ...runData, phase: 'read' });
       // Reader facts would need a JD and page PNGs — skip if unavailable
-      console.log('  (Reader facts require JD and page PNGs — save JD to jds/ to enable)');
+      console.log(`  (Reader facts require JD and page PNGs — save JD to ${rel(PATHS.jdsDir)}/ to enable)`);
     }
 
     // ── S6: Evidence and receipt ──
@@ -610,7 +627,8 @@ async function runGate(target, reportOnly = false) {
     if (evidenceData.outcome === 'pass') {
       writeReceipt(evidenceData, evDir);
       closeRun('pass');
-      console.log(`\n✅ PASS — receipt issued: output/evidence/${name}/receipt.json`);
+      console.log(`\n✅ PASS — receipt issued: ${rel(join(evDir, 'receipt.json'))}`);
+      process.exitCode = EXIT.pass;
     } else if (evidenceData.outcome === 'owner-call') {
       closeRun('owner-call');
       console.log(`\n🟡 OWNER CALL — ${ownerCalls.length} claim(s) need your review:`);
@@ -618,26 +636,41 @@ async function runGate(target, reportOnly = false) {
         console.log(`  "${call.text.slice(0, 100)}"`);
         console.log(`  Reason: ${call.reason || call.explanation || 'graders disagree'}`);
       }
-      console.log(`\nUse /cv-gate-learn "<correction>" to record your answer as a permanent rule.`);
+      console.log(`\nReview these claims against your source and decide: keep, reword from the source, or delete.`);
+      process.exitCode = EXIT['owner-call'];
     } else {
       // FAIL
       if (!reportOnly) {
-        await runFixRounds(pdfPath, htmlPath, cvMd, finalFailed, rulesFindings, config, runId, evDir);
+        process.exitCode = await runFixRounds(pdfPath, htmlPath, cvMd, finalFailed, rulesFindings, config, runId, evDir);
       } else {
         closeRun('fail');
         console.log(`\n❌ FAIL (report-only mode — no auto-fix):`);
         for (const f of finalFailed.slice(0, 10)) {
           console.log(`  "${f.text.slice(0, 100)}"`);
-          console.log(`  → ${f.fix || 'delete or reword from cv.md'}`);
+          console.log(`  → ${f.fix || `delete or reword from ${basename(CV_MD_PATH)}`}`);
         }
+        for (const e of rulesFindings.filter(f => f.severity === 'error').slice(0, 10)) {
+          console.log(`  [${e.rule}] ${e.message}`);
+        }
+        process.exitCode = EXIT.fail;
       }
     }
 
   } catch (err) {
-    closeRun('error', { error: err.message });
-    console.error(`❌ Gate error: ${err.message}`);
-    process.exit(1);
+    return finishError(err.message, evDir, runId);
   }
+}
+
+/** ERROR outcome: record why, write evidence (never a receipt), exit 3. */
+async function finishError(reason, evDir, runId, probe = null, ledger = []) {
+  closeRun('error', { error: reason });
+  try {
+    const { writeEvidence } = await import('./evidence.mjs');
+    writeEvidence({ runId, outcome: 'error', error: reason, isolationProbe: probe, claimLedger: ledger, rulesFindings: [] }, evDir);
+  } catch {}
+  console.error(`\n⛔ ERROR — ${reason}`);
+  console.error('The gate could not judge this CV. No receipt was issued.');
+  process.exitCode = EXIT.error;
 }
 
 async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, config, runId, evDir) {
@@ -648,6 +681,13 @@ async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, 
   const { runAllRules } = await import('./rules.mjs');
   const { extractClaims, gradeClaims, secondOpinion } = await import('./grader.mjs');
   const { htmlToText } = await import('./rules.mjs');
+
+  // Keep the original HTML so every auto-fix can be reviewed and undone
+  if (htmlPath && existsSync(htmlPath)) {
+    const backup = join(evDir, `${basename(htmlPath, '.html')}.before-fix.html`);
+    if (!existsSync(backup)) writeFileSync(backup, readFileSync(htmlPath));
+    console.log(`  Original HTML saved: ${rel(backup)}`);
+  }
 
   for (round = 1; round <= maxRounds; round++) {
     console.log(`\n🔧 Fix round ${round}/${maxRounds}…`);
@@ -701,20 +741,32 @@ async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, 
     if (!changed) {
       console.log('  No auto-fixable changes — escalating to OWNER CALL');
       closeRun('owner-call', { fixRounds: round });
-      return;
+      return EXIT['owner-call'];
     }
 
     // Write fixed HTML
     writeFileSync(currentHtmlPath, html);
 
-    // Regenerate PDF
+    // Regenerate PDF with the project's own build command
+    if (!REGENERATE_CMD) {
+      closeRun('owner-call', { fixRounds: round, error: 'no-regenerate-cmd' });
+      console.log(`\n🟡 Fixed HTML written to ${rel(currentHtmlPath)}, but no regenerate_cmd is set in .cv-gate.yml.`);
+      console.log('   Rebuild the PDF yourself, then run /cv-gate again to re-grade.');
+      return EXIT['owner-call'];
+    }
     const pdfName = basename(pdfPath, '.pdf');
-    console.log(`  Regenerating PDF…`);
+    // Placeholders are shell-quoted: file names are untrusted input
+    const cmd = REGENERATE_CMD
+      .replaceAll('{name}', shellQuote(pdfName))
+      .replaceAll('{pdf}', shellQuote(pdfPath))
+      .replaceAll('{html}', shellQuote(currentHtmlPath));
+    console.log(`  Regenerating PDF: ${cmd}`);
     const { spawnSync } = await import('child_process');
-    const pdfResult = spawnSync('node', ['generate-pdf.mjs', pdfName], {
+    const pdfResult = spawnSync(cmd, {
       cwd: PROJECT_DIR,
+      shell: true,
       encoding: 'utf-8',
-      timeout: 60000,
+      timeout: 120000,
     });
     if (pdfResult.status !== 0) {
       console.error(`  ❌ PDF regeneration failed: ${pdfResult.stderr}`);
@@ -724,7 +776,7 @@ async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, 
     // Re-grade from scratch
     const newHtml = readFileSync(currentHtmlPath, 'utf-8');
     const newCvText = h2t ? h2t(newHtml) : newHtml.replace(/<[^>]+>/g, ' ');
-    const newFindings = runAllRules(newCvText, newHtml, cvMd, {});
+    const newFindings = runAllRules(newCvText, newHtml, cvMd, { skipR6: !existsSync(PATHS.template) });
     const newClaims = extractClaims(newCvText, newHtml);
     const newGrade = await gradeClaims(newClaims, cvMd, config);
 
@@ -750,7 +802,7 @@ async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, 
       writeReceipt(evidenceData, evDir);
       closeRun('pass', { fixRounds: round });
       console.log(`\n✅ PASS after ${round} fix round(s) — receipt issued`);
-      return;
+      return EXIT.pass;
     }
 
     initialFailed = stillFailed;
@@ -760,10 +812,10 @@ async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, 
   // Three rounds exhausted
   closeRun('fail', { fixRounds: round - 1 });
   console.log(`\n❌ FAIL — ${maxRounds} fix rounds exhausted. Manual review needed.`);
-  console.log(`Evidence: output/evidence/${basename(pdfPath, '.pdf')}/`);
+  console.log(`Evidence: ${rel(evDir)}/`);
+  return EXIT.fail;
 }
 
-function hashFile2(p) { return hashFile(p); }
 
 // ───────────────────────── CLI dispatch ─────────────────────
 
@@ -777,6 +829,8 @@ if (args.includes('--self-test')) {
   await runHookCheck();
 } else if (args.includes('--guard-check')) {
   await runGuardCheck();
+} else if (args.includes('--abort')) {
+  runAbort();
 } else if (args.includes('--status')) {
   await runStatus();
 } else if (args.includes('--run') || args.includes('--check')) {
@@ -791,6 +845,6 @@ if (args.includes('--self-test')) {
 } else if (args.length === 0) {
   await runGate(null, false);
 } else {
-  console.log(`Usage: node cv-gate.mjs [--preflight|--self-test|--hook|--guard-check|--status|--run [target]|--check [target]]`);
+  console.log(`Usage: node cv-gate.mjs [--preflight|--self-test|--hook|--guard-check|--status|--abort|--run [target] [--report-only]|--check [target]]`);
   process.exit(1);
 }

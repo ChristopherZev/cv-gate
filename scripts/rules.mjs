@@ -10,25 +10,46 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { basename } from 'path';
+import { pathToFileURL, fileURLToPath } from 'url';
+import { PATHS, rel } from './paths.mjs';
 
-const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const PROJECT_DIR = join(SKILL_DIR, '..', '..', '..');
-
-// Re-import pipeline gates (read-only import, never modifies files)
+// Optional: re-import the host pipeline's own gates (read-only import).
+// Configure with `pipeline_gates` in .cv-gate.yml. Each module may export
+// checkVariant / htmlToText and/or checkLayout / LIMITS. None configured → R0 skipped.
 let checkVariant, htmlToText, checkLayout, LIMITS;
-try {
-  ({ checkVariant, htmlToText } = await import(join(PROJECT_DIR, 'cv-provenance.mjs')));
-  ({ checkLayout, LIMITS } = await import(join(PROJECT_DIR, 'cv-layout.mjs')));
-} catch {
-  // Will report as an error if R0 is called
+let pipelineGateError = null;
+for (const p of PATHS.pipelineGates) {
+  try {
+    const mod = await import(pathToFileURL(p).href);
+    checkVariant ??= mod.checkVariant;
+    htmlToText ??= mod.htmlToText;
+    checkLayout ??= mod.checkLayout;
+    LIMITS ??= mod.LIMITS;
+  } catch (err) {
+    pipelineGateError = `${rel(p)}: ${err.message}`;
+  }
 }
+
+// Fallback HTML → text when the host pipeline provides none
+htmlToText ??= function basicHtmlToText(html) {
+  return String(html)
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<\/(p|div|li|h[1-6]|tr|section)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+};
 
 // ───────────────────────── helpers ──────────────────────────
 
 function loadLearnedRules() {
-  const p = join(PROJECT_DIR, 'data', 'cv-gate', 'learned-rules.json');
+  const p = PATHS.learnedRules;
   if (!existsSync(p)) return [];
   try { return JSON.parse(readFileSync(p, 'utf-8')); } catch { return []; }
 }
@@ -80,8 +101,8 @@ function extractContactFromHtml(cvText) {
 }
 
 function loadProfileYml() {
-  const p = join(PROJECT_DIR, 'config', 'profile.yml');
-  if (!existsSync(p)) return {};
+  const p = PATHS.profile;
+  if (!p || !existsSync(p)) return {};
   const text = readFileSync(p, 'utf-8');
   const out = {};
   for (const line of text.split('\n')) {
@@ -94,8 +115,8 @@ function loadProfileYml() {
 function loadTemplateCssClasses(cvHtml = '') {
   const classes = new Set();
   // Load from template
-  const p = join(PROJECT_DIR, 'templates', 'cv-template.html');
-  if (existsSync(p)) {
+  const p = PATHS.template;
+  if (p && existsSync(p)) {
     const html = readFileSync(p, 'utf-8');
     for (const m of html.matchAll(/class="([^"]+)"/g)) {
       for (const c of m[1].split(/\s+/)) classes.add(c);
@@ -103,8 +124,8 @@ function loadTemplateCssClasses(cvHtml = '') {
   }
   // Also allow classes defined in the CV's own <style> block (handles multi-selector rules)
   // E.g. ".avoid-break, .project { ... }" — split on commas/spaces between selectors
-  for (const m of cvHtml.matchAll(/\.([a-z][a-z0-9_-]+)/g)) {
-    classes.add(m[1]);
+  for (const style of cvHtml.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) {
+    for (const m of style[1].matchAll(/\.([a-zA-Z][\w-]*)/g)) classes.add(m[1]);
   }
   return classes;
 }
@@ -113,26 +134,27 @@ function loadTemplateCssClasses(cvHtml = '') {
 
 function r0PipelineGates(cvText, cvHtml, cvMd) {
   const findings = [];
-  if (!checkVariant || !checkLayout) {
-    findings.push({
-      rule: 'R0',
-      severity: 'error',
-      message: 'Could not import pipeline gates (cv-provenance.mjs or cv-layout.mjs). Install may be needed.',
-    });
+  if (pipelineGateError) {
+    // Configured but broken: fail loudly rather than silently skipping a gate
+    findings.push({ rule: 'R0', severity: 'error', message: `Could not import pipeline gate ${pipelineGateError}` });
     return findings;
   }
 
-  const provenance = checkVariant(cvText, cvMd);
-  for (const e of provenance.errors) {
-    findings.push({ rule: 'R0', severity: 'error', message: `provenance: [${e.kind}] "${e.value}" — ${e.context}` });
+  if (checkVariant) {
+    const provenance = checkVariant(cvText, cvMd);
+    for (const e of provenance.errors || []) {
+      findings.push({ rule: 'R0', severity: 'error', message: `provenance: [${e.kind}] "${e.value}" — ${e.context}` });
+    }
   }
 
-  const layout = checkLayout(cvHtml, cvMd);
-  for (const e of layout.errors) {
-    findings.push({ rule: 'R0', severity: 'error', message: `layout: ${e}` });
-  }
-  for (const w of layout.warnings) {
-    findings.push({ rule: 'R0', severity: 'warn', message: `layout: ${w}` });
+  if (checkLayout) {
+    const layout = checkLayout(cvHtml, cvMd);
+    for (const e of layout.errors || []) {
+      findings.push({ rule: 'R0', severity: 'error', message: `layout: ${e}` });
+    }
+    for (const w of layout.warnings || []) {
+      findings.push({ rule: 'R0', severity: 'warn', message: `layout: ${w}` });
+    }
   }
 
   return findings;
@@ -185,9 +207,9 @@ function r1FixedSections(cvText, cvHtml, cvMd) {
   return findings;
 }
 
-function r2ContactRow(cvText, cvHtml, cvMd) {
+function r2ContactRow(cvText, cvHtml, cvMd, opts = {}) {
   const findings = [];
-  const profile = loadProfileYml();
+  const profile = opts.profile ?? loadProfileYml();
   const checks = [
     { key: 'email', value: profile.email || '' },
     { key: 'linkedin', value: profile.linkedin || '' },
@@ -198,7 +220,7 @@ function r2ContactRow(cvText, cvHtml, cvMd) {
       findings.push({
         rule: 'R2',
         severity: 'error',
-        message: `Contact field "${key}" from config/profile.yml not found in CV: "${value}"`,
+        message: `Contact field "${key}" from ${basename(PATHS.profile)} not found in CV: "${value}"`,
       });
     }
   }
@@ -311,7 +333,7 @@ function r6TemplateClasses(cvText, cvHtml, cvMd) {
       findings.push({
         rule: 'R6',
         severity: 'error',
-        message: `CSS class not in cv-template.html: "${cls}"`,
+        message: `CSS class not in ${basename(PATHS.template)} or the CV's <style>: "${cls}"`,
       });
     }
   }
@@ -319,9 +341,9 @@ function r6TemplateClasses(cvText, cvHtml, cvMd) {
   return findings;
 }
 
-function r7LearnedRules(cvText, cvHtml, cvMd) {
+function r7LearnedRules(cvText, cvHtml, cvMd, opts = {}) {
   const findings = [];
-  const rules = loadLearnedRules();
+  const rules = opts.learnedRules ?? loadLearnedRules();
 
   for (const rule of rules) {
     if (!rule.pattern || !rule.message) continue;
@@ -349,16 +371,26 @@ function r7LearnedRules(cvText, cvHtml, cvMd) {
 
 // ───────────────────────── main export ──────────────────────
 
+/**
+ * opts:
+ *   skipR0, skipR6        skip project-dependent rules
+ *   profile               inject contact profile instead of reading profile_file
+ *   learnedRules          inject learned rules instead of reading data_dir
+ *   isolated              fixture mode: all of the above, no project files read
+ */
 export function runAllRules(cvText, cvHtml, cvMd, opts = {}) {
+  if (opts.isolated) {
+    opts = { skipR0: true, skipR6: true, profile: {}, learnedRules: [], ...opts };
+  }
   const findings = [];
-  findings.push(...r0PipelineGates(cvText, cvHtml, cvMd));
+  if (!opts.skipR0) findings.push(...r0PipelineGates(cvText, cvHtml, cvMd));
   findings.push(...r1FixedSections(cvText, cvHtml, cvMd));
-  findings.push(...r2ContactRow(cvText, cvHtml, cvMd));
+  findings.push(...r2ContactRow(cvText, cvHtml, cvMd, opts));
   findings.push(...r3VocabDiff(cvText, cvHtml, cvMd));
   findings.push(...r4TenureClause(cvText, cvHtml, cvMd));
   findings.push(...r5CadenceWords(cvText, cvHtml, cvMd));
   if (!opts.skipR6) findings.push(...r6TemplateClasses(cvText, cvHtml, cvMd));
-  findings.push(...r7LearnedRules(cvText, cvHtml, cvMd));
+  findings.push(...r7LearnedRules(cvText, cvHtml, cvMd, opts));
   return findings;
 }
 
@@ -402,7 +434,15 @@ Certified ScrumMaster (CSM) · Product Management Certificate (PMC)
       name: 'R2: contact match',
       cvText: 'Jane Doe | jane@example.com | linkedin.com/in/janedoe',
       cvHtml: '',
+      profile: { email: 'jane@example.com', linkedin: 'linkedin.com/in/janedoe' },
       expectNone: true, // contact matches
+    },
+    {
+      name: 'R2: contact missing',
+      cvText: 'Jane Doe | jane.d@other.com',
+      cvHtml: '',
+      profile: { email: 'jane@example.com' },
+      expectRule: 'R2',
     },
     {
       name: 'R4: tenure word added',
@@ -420,7 +460,7 @@ Certified ScrumMaster (CSM) · Product Management Certificate (PMC)
 
   let failed = 0;
   for (const c of cases) {
-    const findings = runAllRules(c.cvText, c.cvHtml || '', baseCvMd, { skipR6: true });
+    const findings = runAllRules(c.cvText, c.cvHtml || '', baseCvMd, { isolated: true, profile: c.profile ?? {} });
     if (c.expectRule) {
       const found = findings.some(f => f.rule.startsWith(c.expectRule));
       if (!found) {

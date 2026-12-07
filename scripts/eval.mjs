@@ -10,15 +10,12 @@
  */
 
 import { readFileSync, existsSync, writeFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
 import { gradeClaims } from './grader.mjs';
 
-const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const PROJECT_DIR = join(SKILL_DIR, '..', '..', '..');
+import { PATHS, rel } from './paths.mjs';
 
 function loadLabeledSet() {
-  const p = join(PROJECT_DIR, 'data', 'cv-gate', 'labelled-set.jsonl');
+  const p = PATHS.labelledSet;
   if (!existsSync(p)) return [];
   return readFileSync(p, 'utf-8')
     .split('\n')
@@ -135,7 +132,7 @@ export async function generateEvalReport(config = {}) {
 
   // Run grader on held-out set
   const { readFileSync } = await import('fs');
-  const cvMd = readFileSync(join(PROJECT_DIR, 'cv.md'), 'utf-8');
+  const cvMd = readFileSync(PATHS.source, 'utf-8');
   const heldOutClaims = heldOut.map(l => ({ id: l.id, type: l.type || 'bullet', text: l.text, section: l.section || 'unknown' }));
 
   const gradeResult = await gradeClaims(heldOutClaims, cvMd, config);
@@ -160,12 +157,12 @@ export async function generateEvalReport(config = {}) {
     baselines,
     plantedMissRate: gradeResult.plantedMissRate,
     note: heldOut.length < 20 ? 'WARNING: Fewer than 20 held-out human labels. Numbers are indicative only.' : null,
-    falseAlarmWarning: metrics.falseAlarmRate > 0.1 ? 'FALSE ALARM RATE > 10% — rubric may need work. See data/cv-gate/escapes/' : null,
+    falseAlarmWarning: metrics.falseAlarmRate > 0.1 ? 'FALSE ALARM RATE > 10% — rubric may need work. See ' + rel(PATHS.dataDir) + '/escapes/' : null,
     errors: metrics.errors,
   };
 
   // Write report
-  const reportPath = join(PROJECT_DIR, 'data', 'cv-gate', 'eval-report.json');
+  const reportPath = PATHS.evalReport;
   writeFileSync(reportPath, JSON.stringify(report, null, 2));
   console.log(`Eval report written: ${reportPath}`);
 

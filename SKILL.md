@@ -1,61 +1,85 @@
 ---
 name: cv-gate
-description: "Antagonist CV grader — grades a finished CV against cv.md, proves nothing was fabricated, with evidence. Run after the pipeline produces a CV. Use /cv-gate status to see ungated CVs. Use /cv-gate-learn to turn a correction into a permanent rule."
+description: "Antagonist CV grader — grades a finished CV against the candidate's master CV (source of truth), proves nothing was fabricated, with evidence. Run after a tailored CV is produced. Use /cv-gate status to see ungated CVs."
 argument-hint: "[<html|pdf|#num>] [report] | status"
 allowed-tools:
-  - Bash(node ${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs *)
-  - Bash(node generate-pdf.mjs *)
-  - Edit(output/tmp/cv-*.html)
+  - Bash(node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" *)
 hooks:
   PreToolUse:
     - matcher: "Edit|Write"
       hooks:
         - type: command
-          command: "node .claude/skills/cv-gate/scripts/cv-gate.mjs --guard-check"
+          command: 'f="${CLAUDE_PROJECT_DIR}/.claude/skills/cv-gate/scripts/cv-gate.mjs"; [ -f "$f" ] || f="$HOME/.claude/skills/cv-gate/scripts/cv-gate.mjs"; node "$f" --guard-check'
 ---
 
-!`node .claude/skills/cv-gate/scripts/cv-gate.mjs --preflight`
+!`node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --preflight`
 
 # CV Gate
 
-CV Gate grades a tailored CV against `cv.md` using an isolated grader — no claim passes on the builder's say-so. It is called automatically when the pipeline writes a CV, and can be run manually on any CV.
+CV Gate grades a tailored CV against the project's master CV (`source_file`, default `cv.md`) using an isolated grader — no claim passes on the builder's say-so. Paths and integrations come from `.cv-gate.yml` in the project root; defaults are in `${CLAUDE_SKILL_DIR}/config.yml`.
 
 ## Commands
 
 ```
 /cv-gate                       Grade newest ungated CV
 /cv-gate <html|pdf|#num>       Grade a specific CV
-/cv-gate <cv> report           Report only — no auto-fix (always used for Applied+ rows)
-/cv-gate status                List CVs in output/ with no valid receipt
+/cv-gate <cv> report           Report only — no auto-fix (always used for Applied+ tracker rows)
+/cv-gate status                List CVs in output_dir with no valid receipt
 ```
 
 ## Running the gate
 
-To grade the newest CV:
+Map the user's arguments ($ARGUMENTS) to one of these:
+
+Grade the newest ungated CV:
 ```
-node .claude/skills/cv-gate/scripts/cv-gate.mjs --run
+node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --run
 ```
 
-To grade a specific file:
+Grade a specific file:
 ```
-node .claude/skills/cv-gate/scripts/cv-gate.mjs --run output/cv-acme-pm-2026-01-01.pdf
-```
-
-To grade and report only (no fix rounds):
-```
-node .claude/skills/cv-gate/scripts/cv-gate.mjs --run output/cv-acme-pm-2026-01-01.pdf --report-only
+node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --run <path-to-cv.pdf>
 ```
 
-Install skill dependencies if needed:
+Report only (no fix rounds):
 ```
-npm install --prefix .claude/skills/cv-gate
+node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --run <path-to-cv.pdf> --report-only
+```
+
+Status:
+```
+node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --status
+```
+
+Abort a stuck run (the Stop hook names it):
+```
+node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --abort
+```
+
+## Reading the result
+
+The script prints the outcome and exits with its code:
+
+| Exit | Outcome | What to tell the user |
+|---|---|---|
+| 0 | PASS | Receipt issued; give its path. |
+| 1 | FAIL | List each failing claim with the source wording the grader suggests. Before `cutover_date` the gate is report-only: propose edits, do not make them unasked. |
+| 2 | OWNER CALL | The graders disagree. Show each claim and the reason; the user decides keep / reword / delete. |
+| 3 | ERROR | The gate could not judge (probe failed, CV unreadable, grader error). Report the reason. Never describe this as a pass. |
+
+Evidence for every run is in the CV's evidence folder (`evidence.html`, `claim-ledger.json`). For what each guarantee means, see [references/definition-of-good.md](references/definition-of-good.md); for fix-round rules, [references/fix-rounds.md](references/fix-rounds.md).
+
+If PDF text extraction fails, install the skill's dependency:
+```
+npm install --prefix "${CLAUDE_SKILL_DIR}"
 ```
 
 ## What a fix may contain
 
-Auto-fixes may only: delete a claim, or replace it with wording taken verbatim from the cited `cv.md` lines. The script checks every diff before accepting it. Any change that adds a word not in the cited source is rejected and escalated to OWNER CALL.
+Auto-fixes may only: delete a claim, or replace it with wording taken verbatim from the cited source lines. The script checks every diff before accepting it. Any change that adds a word not in the cited source is rejected and escalated to OWNER CALL.
 
 ## Constraints
 
 1. No skip, force, or waive flag for G1–G6, G9, G10. If the gate cannot run (ERROR), it reports and stops — it never silently passes.
 2. CVs with tracker status Applied or later are graded and reported only. Nothing is regenerated or re-sent without explicit instruction.
+3. Do not edit the source file, `.cv-gate.yml`, the skill folder, or evidence while a run is open — the guard hook blocks it and receipt hashes detect it.

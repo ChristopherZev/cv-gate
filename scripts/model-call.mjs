@@ -2,149 +2,154 @@
 /**
  * model-call.mjs — Isolated Claude calls for cv-gate
  *
- * Uses `claude -p` with minimal flags to run isolated grader calls.
- * The grader never sees the user's CLAUDE.md or tools.
+ * Uses `claude -p` with isolation flags, from an empty temp dir, so the grader
+ * sees only the rubric and the claims: no CLAUDE.md, tools, MCP or project files.
  *
  * Exports:
- *   probeIsolation(config)   → { ok, inputTokens, model, method, error? }
+ *   probeIsolation(config)   → { ok, contextTokens, model, method, error? }
  *   gradeCall(options)       → { result, inputTokens, outputTokens, model, method }
  *   hashContent(str)         → sha256 hex string
  */
 
 import { createHash } from 'crypto';
-import { readFileSync, writeFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { mkdtempSync, rmSync } from 'fs';
+import { join } from 'path';
 import { spawnSync } from 'child_process';
 import { tmpdir } from 'os';
 
-const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-
-function loadConfig() {
-  const p = join(SKILL_DIR, 'config.yml');
-  if (!existsSync(p)) return {};
-  const yaml = readFileSync(p, 'utf-8');
-  const out = {};
-  for (const line of yaml.split('\n')) {
-    const m = line.match(/^(\s*)(\w[\w_]*)\s*:\s*"?([^"#\n]*)"?\s*$/);
-    if (m && !m[1]) out[m[2]] = m[3].trim();
-  }
-  return out;
-}
+import { loadConfig } from './paths.mjs';
 
 /**
- * Run a one-line isolation probe.
- * Uses `claude -p` which runs with minimal context — the system prompt file
- * approach avoids the user's CLAUDE.md from being injected.
+ * Flags that strip the grader down to the rubric: no tools, no MCP servers,
+ * no skills or slash commands, no CLAUDE.md / settings / plugins / hooks,
+ * nothing saved. Probe and grader use the same flags so the probe measures
+ * exactly the context the grader gets.
+ */
+function isolatedArgs(model, systemPrompt) {
+  return [
+    '-p',
+    '--model', model,
+    '--output-format', 'json',
+    '--safe-mode',
+    '--restricted',
+    '--tools', '',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--no-session-persistence',
+    '--system-prompt', systemPrompt,
+  ];
+}
+
+/** Run claude from an empty temp dir so file context from the project cannot leak in. */
+function runIsolated(model, systemPrompt, input, timeout) {
+  const cwd = mkdtempSync(join(tmpdir(), 'cv-gate-grader-'));
+  try {
+    return spawnSync('claude', isolatedArgs(model, systemPrompt), {
+      input,
+      encoding: 'utf-8',
+      timeout,
+      cwd,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+/** Total prompt tokens, cached or not. input_tokens alone hides cached context. */
+function contextTokens(usage = {}) {
+  return (usage.input_tokens || 0)
+    + (usage.cache_creation_input_tokens || 0)
+    + (usage.cache_read_input_tokens || 0);
+}
+
+function servedModels(parsed) {
+  const fromUsage = Object.keys(parsed.modelUsage || {});
+  if (fromUsage.length > 0) return fromUsage;
+  return parsed.model ? [parsed.model] : [];
+}
+
+function modelMatches(served, wanted) {
+  return served.some(m => m === wanted || m.startsWith(`${wanted}-`) || m.startsWith(`${wanted}[`));
+}
+
+const PROBE_SYSTEM = 'Reply with the single word ISOLATED.';
+
+/**
+ * Isolation probe: same flags and working-dir setup as a grader call, with a
+ * one-line system prompt. Passes only if the total context is small (no leaked
+ * CLAUDE.md, tools or project files) and the configured model served it.
  */
 export async function probeIsolation(config = {}) {
-  const model = config.model || loadConfig().truth_grader || 'claude-opus-5-5';
-  const maxInputTokens = parseInt(
-    config.isolation_max_input_tokens || loadConfig().isolation_max_input_tokens || '500',
-    10
-  );
+  const cfg = { ...loadConfig(), ...config };
+  const model = cfg.model || cfg.truth_grader || 'claude-opus-5-5';
+  const maxTokens = parseInt(cfg.isolation_max_context_tokens || '1500', 10);
 
-  const result = spawnSync(
-    'claude',
-    [
-      '-p',
-      '--model', model,
-      '--output-format', 'json',
-      '--restricted',
-    ],
-    {
-      input: 'Reply with exactly the word: ISOLATED. Nothing else.',
-      encoding: 'utf-8',
-      timeout: 30000,
-    }
-  );
+  const result = runIsolated(model, PROBE_SYSTEM, 'Reply now.', 60000);
 
   if (result.error || result.status === null) {
-    return { ok: false, error: `spawn failed: ${result.error?.message || 'unknown'}`, method: 'cli' };
+    return { ok: false, error: `spawn failed: ${result.error?.message || 'timeout'}`, method: 'cli' };
   }
   if (result.status !== 0) {
     return { ok: false, error: result.stderr?.trim() || `exit ${result.status}`, method: 'cli' };
   }
 
-  try {
-    const parsed = JSON.parse(result.stdout);
-    const inputTokens = parsed.usage?.input_tokens || 0;
-    const outputTokens = parsed.usage?.output_tokens || 0;
-    const servedModel = parsed.model || '';
-    const text = parsed.result || parsed.content || '';
+  let parsed;
+  try { parsed = JSON.parse(result.stdout); }
+  catch { return { ok: false, error: 'Could not parse isolation probe output', method: 'cli', raw: result.stdout.slice(0, 200) }; }
 
-    // Probe passes if: input tokens are small (no leaked CLAUDE.md) and model matches
-    // CLI may not return model field — don't fail on empty model
-    const modelOk = !servedModel || servedModel.includes(model.split('-').slice(0, 2).join('-')) || servedModel === model;
-    const tokenOk = inputTokens < maxInputTokens;
-    const ok = tokenOk; // primary check; modelOk is advisory
+  const tokens = contextTokens(parsed.usage);
+  const served = servedModels(parsed);
+  const tokenOk = tokens > 0 && tokens < maxTokens;
+  const modelOk = modelMatches(served, model);
 
-    return { ok, inputTokens, outputTokens, model: servedModel, method: 'cli', text };
-  } catch {
-    // Try to extract model from non-JSON output
-    return { ok: false, error: 'Could not parse isolation probe output', method: 'cli', raw: result.stdout.slice(0, 200) };
-  }
+  return {
+    ok: tokenOk && modelOk,
+    error: !tokenOk ? `context ${tokens} tokens (limit ${maxTokens}) — grader is not isolated`
+      : !modelOk ? `served model [${served.join(', ')}] is not the configured ${model}` : undefined,
+    contextTokens: tokens,
+    limit: maxTokens,
+    model: served.join(', '),
+    requestedModel: model,
+    method: 'cli',
+  };
 }
 
 /**
- * Run a grader call with an isolated system prompt.
- * Writes system prompt to a temp file to avoid shell escaping issues.
+ * Run a grader call with the rubric as the only system prompt.
  */
 export async function gradeCall({ systemPrompt, userMessages, model, schema, timeout = 120000 }) {
   const userContent = userMessages.map(m =>
     typeof m === 'string' ? m : (m.content || m.text || '')
   ).join('\n\n');
 
-  // Write system prompt to temp file to keep it clean
-  const sysFile = join(tmpdir(), `cv-gate-sys-${Date.now()}.txt`);
-  writeFileSync(sysFile, systemPrompt, 'utf-8');
+  const result = runIsolated(model, systemPrompt, userContent, timeout);
 
-  try {
-    const result = spawnSync(
-      'claude',
-      [
-        '-p',
-        '--model', model,
-        '--output-format', 'json',
-        '--restricted',
-        '--system-prompt', systemPrompt,
-      ],
-      {
-        input: userContent,
-        encoding: 'utf-8',
-        timeout,
-      }
-    );
-
-    if (result.error || result.status === null) {
-      throw new Error(`spawn failed: ${result.error?.message || 'unknown'}`);
-    }
-    if (result.status !== 0) {
-      throw new Error(`claude exited ${result.status}: ${result.stderr?.trim()}`);
-    }
-
-    let text = '';
-    try {
-      const parsed = JSON.parse(result.stdout);
-      text = parsed.result || parsed.content || result.stdout;
-      const structured = extractJSON(text, schema);
-      return {
-        result: structured,
-        inputTokens: parsed.usage?.input_tokens || 0,
-        outputTokens: parsed.usage?.output_tokens || 0,
-        model: parsed.model || model,
-        method: 'cli',
-        raw: text,
-      };
-    } catch {
-      // JSON output flag not supported or not structured — try parsing stdout directly
-      text = result.stdout;
-      const structured = extractJSON(text, schema);
-      return { result: structured, inputTokens: 0, outputTokens: 0, model, method: 'cli', raw: text };
-    }
-  } finally {
-    try { if (existsSync(sysFile)) require('fs').unlinkSync(sysFile); } catch {}
+  if (result.error || result.status === null) {
+    throw new Error(`spawn failed: ${result.error?.message || 'timeout'}`);
   }
+  if (result.status !== 0) {
+    throw new Error(`claude exited ${result.status}: ${result.stderr?.trim()}`);
+  }
+
+  let parsed;
+  try { parsed = JSON.parse(result.stdout); }
+  catch { throw new Error(`grader output was not JSON (first 200 chars: ${result.stdout.slice(0, 200)})`); }
+  if (parsed.is_error) throw new Error(`grader returned an error: ${parsed.result || parsed.subtype}`);
+
+  const served = servedModels(parsed);
+  if (!modelMatches(served, model)) {
+    throw new Error(`served model [${served.join(', ')}] is not the configured ${model}`);
+  }
+
+  return {
+    result: extractJSON(parsed.result || '', schema),
+    inputTokens: contextTokens(parsed.usage),
+    outputTokens: parsed.usage?.output_tokens || 0,
+    model: served.join(', '),
+    method: 'cli',
+    raw: parsed.result,
+  };
 }
 
 /**

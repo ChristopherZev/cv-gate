@@ -8,9 +8,9 @@
  *   renderPdfPages(pdfPath, outDir) → string[] (PNG paths)
  */
 
-import { existsSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, writeFileSync, mkdirSync, readdirSync } from 'fs';
 import { join, dirname, basename } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { spawnSync } from 'child_process';
 
 const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -23,9 +23,12 @@ export async function extractPdfText(pdfPath) {
 
   // Try pdfjs-dist first (skill-local dependency)
   try {
-    const pdfjsPath = join(SKILL_DIR, 'node_modules', 'pdfjs-dist', 'build', 'pdf.mjs');
-    if (existsSync(pdfjsPath)) {
-      return await extractWithPdfjs(pdfPath, pdfjsPath);
+    // The legacy build is the one pdfjs supports in Node
+    const pdfjsPath = ['legacy/build/pdf.mjs', 'build/pdf.mjs']
+      .map(f => join(SKILL_DIR, 'node_modules', 'pdfjs-dist', f))
+      .find(existsSync);
+    if (pdfjsPath) {
+      return await extractWithPdfjs(pdfPath, pathToFileURL(pdfjsPath).href);
     }
   } catch {
     // Fall through
@@ -39,7 +42,7 @@ export async function extractPdfText(pdfPath) {
   const strings = spawnSync('strings', [pdfPath], { encoding: 'utf-8', timeout: 10000 });
   if (strings.status === 0) return strings.stdout;
 
-  throw new Error('No PDF text extraction method available. Install pdfjs-dist: npm install --prefix .claude/skills/cv-gate');
+  throw new Error('No PDF text extraction method available. Install pdfjs-dist: npm install --prefix ' + SKILL_DIR);
 }
 
 async function extractWithPdfjs(pdfPath, pdfjsPath) {
@@ -51,7 +54,13 @@ async function extractWithPdfjs(pdfPath, pdfjsPath) {
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
-    texts.push(content.items.map(item => item.str).join(' '));
+    // Keep line breaks so bullets and headings survive extraction
+    let pageText = '';
+    for (const item of content.items) {
+      pageText += item.str;
+      pageText += item.hasEOL ? '\n' : (item.str && !/\s$/.test(item.str) ? ' ' : '');
+    }
+    texts.push(pageText);
   }
   return texts.join('\n');
 }
@@ -127,7 +136,6 @@ export function renderPdfPages(pdfPath, outDir) {
 
   if (result.status === 0) {
     // Find generated PNG files
-    const { readdirSync } = require('fs');
     return readdirSync(outDir)
       .filter(f => f.startsWith('page-') && f.endsWith('.png'))
       .sort()
@@ -142,7 +150,6 @@ export function renderPdfPages(pdfPath, outDir) {
   );
 
   if (gs.status === 0) {
-    const { readdirSync } = require('fs');
     return readdirSync(outDir).filter(f => f.endsWith('.png')).sort().map(f => join(outDir, f));
   }
 
