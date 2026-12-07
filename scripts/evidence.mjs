@@ -8,11 +8,11 @@
  *   readReceipt(pdfPath)            → receipt | null
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from 'fs';
 import { join, basename } from 'path';
 import { createHash } from 'crypto';
 
-import { PATHS } from './paths.mjs';
+import { PATHS, SKILL_DIR } from './paths.mjs';
 
 export function evidenceDir(pdfPath) {
   const name = basename(pdfPath, '.pdf');
@@ -22,6 +22,10 @@ export function evidenceDir(pdfPath) {
 export function writeEvidence(runData, outDir) {
   if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
   const paths = {};
+
+  // A receipt from an earlier run must not outlive a run that did not pass
+  const oldReceipt = join(outDir, 'receipt.json');
+  if (runData.outcome !== 'pass' && existsSync(oldReceipt)) unlinkSync(oldReceipt);
 
   if (runData.claimLedger) {
     const p = join(outDir, 'claim-ledger.json');
@@ -78,11 +82,13 @@ export function writeReceipt(runData, outDir) {
     cv_html_hash: runData.cvHtmlHash,
     cv_md_hash: runData.cvMdHash,
     jd_hash: runData.jdHash || null,
-    prompt_hashes: runData.promptHashes || {},
-    ledger_hash: runData.ledgerHash || null,
+    prompt_hashes: promptHashes(),
+    ledger_hash: hashString(JSON.stringify(runData.claimLedger || [])),
+    rules_hash: hashString(JSON.stringify(runData.rulesFindings || [])),
     model_ids: {
-      truth: runData.servedModel || runData.config?.truth_grader,
-      second_opinion: runData.secondOpinionModel || runData.config?.second_opinion,
+      truth: runData.servedModel || null,
+      // null when no claim was disputed, so no second opinion was needed
+      second_opinion: runData.secondOpinionModel || null,
     },
     token_usage: runData.tokenUsage || {},
     isolation_probe: runData.isolationProbe || null,
@@ -94,6 +100,17 @@ export function writeReceipt(runData, outDir) {
   const receiptPath = join(outDir, 'receipt.json');
   writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
   return receiptPath;
+}
+
+/** sha256 of every prompt file the grader used, so a receipt pins the rubric. */
+function promptHashes() {
+  const dir = join(SKILL_DIR, 'prompts');
+  if (!existsSync(dir)) return {};
+  const out = {};
+  for (const f of readdirSync(dir).filter(f => f.endsWith('.json')).sort()) {
+    out[f] = hashFile(join(dir, f));
+  }
+  return out;
 }
 
 export function readReceipt(pdfPath) {

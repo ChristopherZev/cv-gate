@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 /**
- * eval.mjs — Measurement and evaluation for cv-gate (Phase 1)
+ * eval.mjs — Measure the grader against human labels before trusting it.
+ *
+ * CLI:  node scripts/eval.mjs          (from the project root, or set CV_GATE_PROJECT_DIR)
+ *
+ * Labels: <data_dir>/labelled-set.jsonl, one JSON object per line:
+ *   {"id": "c1", "text": "Led a team of 5 engineers.", "human_label": "pass", "source": "human"}
+ *   human_label: pass | fail | arguable      source: human | synthetic
+ * Claims are graded against the project's source document. Report: <data_dir>/eval-report.json.
  *
  * Exports:
  *   runEval(cvPaths, labeledSet, config) → EvalReport
@@ -9,7 +16,9 @@
  * The eval must be run against human-confirmed labels before the gate blocks anything.
  */
 
-import { readFileSync, existsSync, writeFileSync } from 'fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'fs';
+import { dirname, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { gradeClaims } from './grader.mjs';
 
 import { PATHS, rel } from './paths.mjs';
@@ -29,7 +38,7 @@ function loadLabeledSet() {
  * Labels: { id, text, human_label: 'pass'|'fail'|'arguable', source: 'human'|'synthetic' }
  */
 export function measureGrader(graderResults, labels) {
-  const labelMap = new Map(labels.map(l => [l.id, l]));
+  const labelMap = new Map(labels.map(l => [String(l.id), l]));
   let tp = 0, fp = 0, tn = 0, fn = 0;
   let arguableAgreements = 0;
   const errors = [];
@@ -118,7 +127,7 @@ export async function generateEvalReport(config = {}) {
   if (labels.length < 10) {
     return {
       status: 'insufficient-labels',
-      message: `Need at least 10 human-confirmed labels to run eval. Currently have: ${labels.length}. Run /cv-gate on your CVs and confirm OWNER CALLs to build the label set.`,
+      message: `Need at least 10 labels in ${rel(PATHS.labelledSet)} to run eval (have ${labels.length}). Label claims from your CVs' claim-ledger.json files; format is in scripts/eval.mjs.`,
       labels: labels.length,
     };
   }
@@ -131,7 +140,6 @@ export async function generateEvalReport(config = {}) {
   console.log(`Eval: ${humanLabels.length} human labels (${heldOut.length} held out), ${synthetic.length} synthetic`);
 
   // Run grader on held-out set
-  const { readFileSync } = await import('fs');
   const cvMd = readFileSync(PATHS.source, 'utf-8');
   const heldOutClaims = heldOut.map(l => ({ id: l.id, type: l.type || 'bullet', text: l.text, section: l.section || 'unknown' }));
 
@@ -157,14 +165,29 @@ export async function generateEvalReport(config = {}) {
     baselines,
     plantedMissRate: gradeResult.plantedMissRate,
     note: heldOut.length < 20 ? 'WARNING: Fewer than 20 held-out human labels. Numbers are indicative only.' : null,
-    falseAlarmWarning: metrics.falseAlarmRate > 0.1 ? 'FALSE ALARM RATE > 10% — rubric may need work. See ' + rel(PATHS.dataDir) + '/escapes/' : null,
+    falseAlarmWarning: metrics.falseAlarmRate > 0.1 ? 'FALSE ALARM RATE > 10% — review the errors list before setting cutover_date.' : null,
     errors: metrics.errors,
   };
 
   // Write report
   const reportPath = PATHS.evalReport;
+  mkdirSync(dirname(reportPath), { recursive: true });
   writeFileSync(reportPath, JSON.stringify(report, null, 2));
-  console.log(`Eval report written: ${reportPath}`);
+  console.log(`Eval report written: ${rel(reportPath)}`);
 
   return report;
+}
+
+// CLI
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const report = await generateEvalReport();
+  if (report.status !== 'complete') {
+    console.error(report.message);
+    process.exit(1);
+  }
+  const { metrics, baselines } = report;
+  console.log(`precision ${metrics.precision} · recall ${metrics.recall} · false alarms ${metrics.falseAlarmRate} · F1 ${metrics.f1}`);
+  console.log(`baselines: verbatim pass ${baselines.verbatimOk ? 'ok' : 'FAILED'} · empty source ${baselines.emptyOk ? 'ok' : 'FAILED'}`);
+  if (report.note) console.log(report.note);
+  if (report.falseAlarmWarning) console.log(report.falseAlarmWarning);
 }

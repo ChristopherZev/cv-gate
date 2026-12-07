@@ -38,7 +38,7 @@ isolation_max_context_tokens: 1500
 # ── Project paths (relative to project root) ──
 source_file: "cv.md"
 output_dir: "output"
-html_dirs: "output/tmp,output"
+html_dirs: "output"
 evidence_dir: "output/evidence"
 data_dir: "data/cv-gate"
 cv_prefix: "cv-"
@@ -46,6 +46,12 @@ profile_file: "config/profile.yml"
 template_file: "templates/cv-template.html"
 tracker_file: "data/applications.md"
 jds_dir: "jds"
+
+# Tracker statuses meaning "already sent" → report-only (whole table cell or word)
+tracker_statuses: "Applied,Responded,Interview,Offer,Rejected,Declined,Withdrawn"
+
+# true = ignore <cv_prefix><number>-… CVs (batch output) in status and the Stop hook
+skip_numbered_cvs: false
 
 # Optional pipeline integrations — empty = disabled
 pipeline_gates: ""

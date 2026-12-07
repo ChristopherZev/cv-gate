@@ -37,7 +37,7 @@ function parseFlatYaml(p) {
 const DEFAULTS = {
   source_file: 'cv.md',
   output_dir: 'output',
-  html_dirs: 'output/tmp,output',
+  html_dirs: 'output',
   evidence_dir: 'output/evidence',
   data_dir: 'data/cv-gate',
   cv_prefix: 'cv-',

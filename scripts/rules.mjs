@@ -12,7 +12,7 @@
 import { readFileSync, existsSync } from 'fs';
 import { basename } from 'path';
 import { pathToFileURL, fileURLToPath } from 'url';
-import { PATHS, rel } from './paths.mjs';
+import { PATHS, rel, loadConfig } from './paths.mjs';
 
 // Optional: re-import the host pipeline's own gates (read-only import).
 // Configure with `pipeline_gates` in .cv-gate.yml. Each module may export
@@ -67,22 +67,7 @@ function parseCertifications(cvMd) {
   return section.split(/[·\n]/).map(s => s.trim()).filter(Boolean);
 }
 
-function parseSkillsSection(cvMd) {
-  const section = extractCvMdSection(cvMd, 'Skills');
-  const categories = {};
-  for (const line of section.split('\n')) {
-    const m = line.match(/^\s*[-*]\s+\*\*([^*]+)\*\*\s*[:：]\s*(.+)/);
-    if (m) categories[m[1].trim()] = m[2].split(',').map(s => s.trim());
-  }
-  return categories;
-}
 
-function extractSkillsFromHtml(cvText) {
-  // Find text between Skills heading and next section
-  const m = cvText.match(/Skills\s+([\s\S]*?)(?=Education|Certifications|$)/i);
-  if (!m) return [];
-  return m[1].split(/[·\n,]/).map(s => s.replace(/[*_]/g, '').trim()).filter(s => s.length > 2);
-}
 
 function extractCertificationsFromHtml(cvText) {
   const m = cvText.match(/Certifications?\s*:?\s*([\s\S]*?)(?=Skills|Education|$)/i);
@@ -160,47 +145,50 @@ function r0PipelineGates(cvText, cvHtml, cvMd) {
   return findings;
 }
 
+const norm = s => s.toLowerCase().replace(/[^a-z0-9+#]/g, '');
+
+/** Items listed under the CV's Skills / Competencies heading, category labels removed. */
+function extractCvSkillItems(cvText) {
+  const m = cvText.match(/(?:^|\n)\s*(?:#+\s*)?(?:technical skills|skills|core competencies|competencies)\s*:?\s*\n([\s\S]*?)(?=\n\s*(?:#+\s*)?(?:education|certifications?|licenses|projects|experience|work experience|languages|awards|publications|interests)\s*:?\s*(?:\n|$)|$)/i);
+  if (!m) return [];
+  const items = [];
+  for (const raw of m[1].split('\n')) {
+    const line = raw.replace(/^\s*(?:#+\s*|[-•*▪◦]\s*)/, '').replace(/^[^:,]{1,40}:\s*/, '');
+    for (const item of line.split(/\s*[,·|;•]\s*/)) {
+      const t = item.replace(/[*_]/g, '').trim();
+      if (t.length >= 2 && t.length <= 60) items.push(t);
+    }
+  }
+  return items;
+}
+
 function r1FixedSections(cvText, cvHtml, cvMd) {
   const findings = [];
-  const masterCerts = parseCertifications(cvMd);
-  const masterSkills = parseSkillsSection(cvMd);
+  const src = basename(PATHS.source);
 
-  // Check certifications in CV text
-  const cvCerts = extractCertificationsFromHtml(cvText);
-  for (const cert of cvCerts) {
-    if (!cert || cert.length < 3) continue;
-    const certNorm = cert.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const inMaster = masterCerts.some(mc => {
-      const mcNorm = mc.toLowerCase().replace(/[^a-z0-9]/g, '');
-      return mcNorm.includes(certNorm) || certNorm.includes(mcNorm);
-    });
-    if (!inMaster) {
+  // Certifications: every CV certification must be in the source's Certifications section
+  const masterCerts = parseCertifications(cvMd);
+  for (const cert of extractCertificationsFromHtml(cvText)) {
+    const c = norm(cert);
+    if (c.length < 3) continue;
+    if (!masterCerts.some(mc => norm(mc).includes(c) || c.includes(norm(mc)))) {
       findings.push({
         rule: 'R1',
         severity: 'error',
-        message: `Certification not in cv.md Certifications section: "${cert}"`,
-        evidence: `cv.md certifications: ${masterCerts.slice(0, 3).join(' · ')} …`,
+        message: masterCerts.length
+          ? `Certification not in ${src} Certifications section: "${cert}"`
+          : `Certification listed, but ${src} has no "#### Certifications" section: "${cert}"`,
+        evidence: masterCerts.length ? `${src} certifications: ${masterCerts.slice(0, 3).join(' · ')}` : undefined,
       });
     }
   }
 
-  // Check skills categories - no additions allowed
-  const cvSkills = extractSkillsFromHtml(cvText);
-  const allMasterSkillTerms = new Set(
-    Object.values(masterSkills).flat().map(s => s.toLowerCase().replace(/[^a-z0-9]/g, ''))
-  );
-  const masterCatNames = new Set(Object.keys(masterSkills).map(k => k.toLowerCase().replace(/[^a-z0-9]/g, '')));
-
-  // Check for category name changes
-  const cvCatMatches = cvText.matchAll(/\*\*([^*]+)\*\*\s*[:：]\s*([\s\S]*?)(?=\n\*\*|$)/g);
-  for (const m of cvCatMatches) {
-    const catNorm = m[1].toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (!masterCatNames.has(catNorm)) {
-      findings.push({
-        rule: 'R1',
-        severity: 'error',
-        message: `Skills category not in cv.md: "${m[1].trim()}"`,
-      });
+  // Skills: every listed skill must appear somewhere in the source
+  const source = norm(cvMd);
+  for (const item of extractCvSkillItems(cvText)) {
+    const n = norm(item);
+    if (n.length >= 2 && !source.includes(n)) {
+      findings.push({ rule: 'R1', severity: 'error', message: `Skill not in ${src}: "${item}"` });
     }
   }
 
@@ -228,38 +216,43 @@ function r2ContactRow(cvText, cvHtml, cvMd, opts = {}) {
   return findings;
 }
 
+// Words that appear in capitals in CVs without being claims: section headers, months, filler.
+// Domain acronyms are deliberately NOT here — a tool or regime missing from the source should fail.
+// Projects add their own with `r3_allow` in .cv-gate.yml.
+const R3_ALLOWED = new Set([
+  'CV', 'JD', 'URL', 'PDF', 'HTML', 'ID', 'NA', 'AT', 'TO', 'AND', 'OR', 'THE', 'OF', 'IN', 'FOR',
+  'PROFESSIONAL', 'SUMMARY', 'EXPERIENCE', 'EDUCATION', 'SKILLS', 'CERTIFICATIONS', 'CERTIFICATION',
+  'PROJECTS', 'WORK', 'CORE', 'COMPETENCIES', 'ACHIEVEMENTS', 'PROFILE', 'CONTACT', 'TECHNICAL',
+  'EMPLOYMENT', 'HISTORY', 'LANGUAGES', 'AWARDS', 'PUBLICATIONS', 'INTERESTS', 'OBJECTIVE', 'ABOUT',
+  'SELECTED', 'KEY', 'ADDITIONAL', 'INFORMATION', 'REFERENCES', 'VOLUNTEER', 'LICENSES', 'PRESENT',
+  'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'SEPT', 'OCT', 'NOV', 'DEC',
+]);
+
 function r3VocabDiff(cvText, cvHtml, cvMd) {
   const findings = [];
-  // New acronyms: uppercase sequences of 2+ chars not in cv.md
-  const acronymRe = /\b([A-Z]{2,}(?:-[A-Z0-9]+)?)\b/g;
-  const cvAcronyms = new Set([...cvText.matchAll(acronymRe)].map(m => m[1]));
-  const masterAcronyms = new Set([...cvMd.matchAll(acronymRe)].map(m => m[1]));
-
-  // Allowed: common English abbreviations, months, and CV section headers
-  // Section headers appear as ALL-CAPS in PDF-extracted text
+  const src = basename(PATHS.source);
   const allowed = new Set([
-    'PM', 'TPM', 'AI', 'ML', 'API', 'AWS', 'CTO', 'CIO', 'MD', 'VP', 'CEO',
-    'JD', 'CV', 'SOX', 'SRE', 'POC', 'RACI', 'KPI', 'SMB', 'SOW', 'QA', 'UI',
-    'PR', 'DEI', 'LOB', 'SQL', 'URL', 'PDF', 'HTML', 'ID', 'IT', 'MCP', 'LLM',
-    'SBOM', 'NA', 'US', 'AT', 'TO', 'AND', 'OR',
-    // CV section headers (appear ALL-CAPS in PDF text)
-    'PROFESSIONAL', 'SUMMARY', 'EXPERIENCE', 'EDUCATION', 'SKILLS', 'CERTIFICATIONS',
-    'PROJECTS', 'WORK', 'CORE', 'COMPETENCIES', 'ACHIEVEMENTS', 'PROFILE', 'CONTACT',
-    'TECHNICAL', 'LEADERSHIP', 'DELIVERY', 'MANAGEMENT', 'PROGRAM', 'INFRASTRUCTURE',
-    'ENTERPRISE', 'SENIOR', 'ASSOCIATE', 'MANAGER', 'ENGINEER', 'ANALYST',
-    // Months
-    'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+    ...R3_ALLOWED,
+    ...String(loadConfig().r3_allow || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
   ]);
+  const sourceLower = cvMd.toLowerCase();
 
-  for (const acr of cvAcronyms) {
-    if (allowed.has(acr)) continue;
-    if (masterAcronyms.has(acr)) continue;
-    findings.push({
-      rule: 'R3',
-      severity: 'error',
-      message: `New acronym not in cv.md: "${acr}" — must-judge`,
-      evidence: 'Sent to grader as must-judge item',
-    });
+  // New acronyms (2+ capitals) and digit-bearing terms (S3, EC2, ISO27001, Python3)
+  const acronyms = new Set([...cvText.matchAll(/\b([A-Z]{2,}(?:-[A-Z0-9]+)?)\b/g)].map(m => m[1]));
+  const digitTerms = new Set([...cvText.matchAll(/\b([A-Za-z]+\d+[A-Za-z0-9]*|\d+[A-Za-z]{2,}[A-Za-z0-9]*)\b/g)].map(m => m[1]));
+  const masterAcronyms = new Set([...cvMd.matchAll(/\b([A-Z]{2,}(?:-[A-Z0-9]+)?)\b/g)].map(m => m[1]));
+
+  for (const acr of acronyms) {
+    if (allowed.has(acr) || masterAcronyms.has(acr)) continue;
+    // ALL-CAPS headings in PDF text are fine if the word exists in the source in any case
+    if (acr.length > 4 && sourceLower.includes(acr.toLowerCase())) continue;
+    findings.push({ rule: 'R3', severity: 'error', message: `New acronym not in ${src}: "${acr}"` });
+  }
+  for (const term of digitTerms) {
+    // Units and ordinals ("10x", "3rd", "24h", "5k", "2nd") are numbers, which the grader checks
+    if (/^\d+(x|st|nd|rd|th|k|m|bn|h|hrs|yrs|ms|pp|gb|tb|mb)$/i.test(term)) continue;
+    if (sourceLower.includes(term.toLowerCase())) continue;
+    findings.push({ rule: 'R3', severity: 'error', message: `New term not in ${src}: "${term}"` });
   }
 
   return findings;
@@ -283,7 +276,7 @@ function r4TenureClause(cvText, cvHtml, cvMd) {
         findings.push({
           rule: 'R4',
           severity: 'error',
-          message: `Tenure clause adds content word not in cv.md tenure sentence: "${word}" in "${sentence.trim()}"`,
+          message: `Tenure clause adds content word not in ${basename(PATHS.source)} tenure sentence: "${word}" in "${sentence.trim()}"`,
         });
         break;
       }
@@ -312,7 +305,7 @@ function r5CadenceWords(cvText, cvHtml, cvMd) {
         findings.push({
           rule: 'R5',
           severity: 'error',
-          message: `Cadence word "${cadence}" paired with "${forumMatch[0]}" not found as a pair in cv.md`,
+          message: `Cadence word "${cadence}" paired with "${forumMatch[0]}" not found as a pair in ${basename(PATHS.source)}`,
           evidence: sentence.trim().slice(0, 150),
         });
       }
@@ -443,6 +436,26 @@ Certified ScrumMaster (CSM) · Product Management Certificate (PMC)
       cvHtml: '',
       profile: { email: 'jane@example.com' },
       expectRule: 'R2',
+    },
+    {
+      name: 'R1: skill not in source',
+      cvText: 'Skills\nAWS, Terraform, Kubernetes\nEducation',
+      expectRule: 'R1',
+    },
+    {
+      name: 'R1: listed skills all in source',
+      cvText: 'Skills\nCloud & Infrastructure: AWS, Terraform\nClaude Code\nEducation',
+      expectNone: true,
+    },
+    {
+      name: 'R3: new acronym',
+      cvText: 'Led GDPR compliance reviews.',
+      expectRule: 'R3',
+    },
+    {
+      name: 'R3: new digit-bearing term',
+      cvText: 'Migrated logs to S3 buckets, cut backlog by ~60% in 30 days and 10x faster.',
+      expectRule: 'R3',
     },
     {
       name: 'R4: tenure word added',

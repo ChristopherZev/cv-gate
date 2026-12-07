@@ -1,12 +1,12 @@
 ---
 name: cv-gate
 description: "Antagonist CV grader — grades a finished CV against the candidate's master CV (source of truth), proves nothing was fabricated, with evidence. Run after a tailored CV is produced. Use /cv-gate status to see ungated CVs."
-argument-hint: "[<html|pdf|#num>] [report] | status"
+argument-hint: "[<html|pdf>] [report] | status"
 allowed-tools:
   - Bash(node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" *)
 hooks:
   PreToolUse:
-    - matcher: "Edit|Write"
+    - matcher: "Edit|Write|NotebookEdit"
       hooks:
         - type: command
           command: 'f="${CLAUDE_PROJECT_DIR}/.claude/skills/cv-gate/scripts/cv-gate.mjs"; [ -f "$f" ] || f="$HOME/.claude/skills/cv-gate/scripts/cv-gate.mjs"; node "$f" --guard-check'
@@ -22,7 +22,7 @@ CV Gate grades a tailored CV against the project's master CV (`source_file`, def
 
 ```
 /cv-gate                       Grade newest ungated CV
-/cv-gate <html|pdf|#num>       Grade a specific CV
+/cv-gate <html|pdf>            Grade a specific CV
 /cv-gate <cv> report           Report only — no auto-fix (always used for Applied+ tracker rows)
 /cv-gate status                List CVs in output_dir with no valid receipt
 ```
@@ -82,4 +82,4 @@ Auto-fixes may only: delete a claim, or replace it with wording taken verbatim f
 
 1. No skip, force, or waive flag for G1–G6, G9, G10. If the gate cannot run (ERROR), it reports and stops — it never silently passes.
 2. CVs with tracker status Applied or later are graded and reported only. Nothing is regenerated or re-sent without explicit instruction.
-3. Do not edit the source file, `.cv-gate.yml`, the skill folder, or evidence while a run is open — the guard hook blocks it and receipt hashes detect it.
+3. Do not edit the source file, the CV being graded, `.cv-gate.yml`, the skill folder, or evidence while a run is open — the guard hook blocks it and receipt hashes detect it.

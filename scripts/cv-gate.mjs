@@ -100,10 +100,10 @@ function readReceipt(pdfPath) {
 }
 
 function isInteractiveCvName(name) {
-  // Interactive: <prefix><company>-<role>.html/pdf
-  // Batch: <prefix><number>-<company>-<role>.html/pdf (skipped by the Stop hook)
   if (!name.startsWith(CV_PREFIX)) return false;
-  return !/^\d/.test(name.slice(CV_PREFIX.length));
+  // Optional: projects that batch-generate <prefix><number>-… CVs can exclude them from the gate
+  const skipNumbered = /^(true|yes|1)$/i.test(String(loadConfig().skip_numbered_cvs || ''));
+  return !(skipNumbered && /^\d+-/.test(name.slice(CV_PREFIX.length)));
 }
 
 function findCvPdfs() {
@@ -128,18 +128,30 @@ function findNewestCvHtml(pdfPath) {
   return null;
 }
 
+/**
+ * True if the tracker shows this CV was already sent. A tracker line matches the
+ * CV when it contains the CV file name, or its slug once the line is reduced to
+ * a-z0-9 and dashes (so "| Acme | Backend Engineer |" matches cv-acme-backend-engineer).
+ * The status must be a whole table cell, or a whole word on a non-table line.
+ */
 function isTrackerApplied(pdfPath) {
   const dataPath = PATHS.tracker;
   if (!dataPath || !existsSync(dataPath)) return false;
   const name = basename(pdfPath, '.pdf');
-  const companySlug = name.slice(CV_PREFIX.length).replace(/-\d{4}.*$/, '');
-  const data = readFileSync(dataPath, 'utf-8');
-  // Look for the company in the tracker with an "Applied" or later status
-  const statuses = ['Applied', 'Responded', 'Interview', 'Offer', 'Rejected', 'Declined', 'Withdrawn'];
-  for (const line of data.split('\n')) {
-    if (!line.includes(companySlug)) continue;
-    for (const status of statuses) {
-      if (line.toLowerCase().includes(status.toLowerCase())) return true;
+  const slug = name.slice(CV_PREFIX.length).replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/^\d+-/, '').toLowerCase();
+  if (slug.length < 3) return false;
+  const statuses = String(loadConfig().tracker_statuses || '')
+    .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+
+  for (const line of readFileSync(dataPath, 'utf-8').split('\n')) {
+    const lower = line.toLowerCase();
+    const flat = lower.replace(/[^a-z0-9]+/g, '-');
+    if (!lower.includes(name.toLowerCase()) && !`-${flat}-`.includes(`-${slug}-`)) continue;
+    if (line.includes('|')) {
+      const cells = lower.split('|').map(c => c.trim().replace(/[*_`]/g, ''));
+      if (cells.some(c => statuses.includes(c))) return true;
+    } else if (statuses.some(st => new RegExp(`\\b${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(lower))) {
+      return true;
     }
   }
   return false;
@@ -258,9 +270,8 @@ function findUngatedCvs() {
     if (!isInteractiveCvName(basename(pdf))) return false;
     const receipt = readReceipt(pdf);
     if (!receipt) return true;
-    // Verify receipt is current (PDF hasn't changed since receipt was issued)
-    const currentHash = hashFile(pdf);
-    return receipt.cv_pdf_hash !== currentHash;
+    // A receipt is valid only for the exact PDF and source it was issued for
+    return receipt.cv_pdf_hash !== hashFile(pdf) || receipt.cv_md_hash !== hashFile(CV_MD_PATH);
   });
 }
 
@@ -316,13 +327,15 @@ async function runGuardCheck() {
   let toolInput;
   try { toolInput = JSON.parse(input); } catch { process.exit(0); }
 
-  const filePath = toolInput?.tool_input?.file_path || toolInput?.file_path || '';
+  const filePath = toolInput?.tool_input?.file_path || toolInput?.tool_input?.notebook_path || toolInput?.file_path || '';
   if (!filePath) process.exit(0);
 
   const absPath = resolve(PROJECT_DIR, filePath);
 
   // Exact file or anything inside a protected directory (not mere name prefixes)
-  const isProtected = PROTECTED.some(p => p && (absPath === resolve(p) || absPath.startsWith(resolve(p) + sep)));
+  // The CV being graded is frozen too: the PDF/HTML pair must stay what was graded
+  const frozen = [...PROTECTED, openRun.cv_path, openRun.html_path];
+  const isProtected = frozen.some(p => p && (absPath === resolve(p) || absPath.startsWith(resolve(p) + sep)));
   if (isProtected) {
     // Also verify source hasn't already changed
     const currentCvMdHash = hashFile(CV_MD_PATH);
@@ -351,9 +364,10 @@ async function runStatus() {
     const applied = isTrackerApplied(pdf);
     const name = basename(pdf);
     if (receipt) {
-      const hash = hashFile(pdf);
-      const current = receipt.cv_pdf_hash === hash;
-      console.log(`  ${current ? '✅' : '⚠️ '} ${name} — ${receipt.outcome?.toUpperCase() || 'UNKNOWN'} ${current ? '' : '(PDF changed, re-gate needed)'}${applied ? ' [Applied+]' : ''}`);
+      const pdfOk = receipt.cv_pdf_hash === hashFile(pdf);
+      const srcOk = receipt.cv_md_hash === hashFile(CV_MD_PATH);
+      const why = !pdfOk ? ' (PDF changed, re-gate needed)' : !srcOk ? ' (source changed, re-gate needed)' : '';
+      console.log(`  ${pdfOk && srcOk ? '✅' : '⚠️ '} ${name} — ${receipt.outcome?.toUpperCase() || 'UNKNOWN'}${why}${applied ? ' [Applied+]' : ''}`);
     } else {
       console.log(`  ❌ ${name} — no receipt${applied ? ' [Applied+ — report only]' : ''}`);
     }
@@ -465,199 +479,199 @@ async function runGate(target, reportOnly = false) {
     }
     console.log(`✅ Isolation probe: ${probe.contextTokens} context tokens (limit ${probe.limit}), model: ${probe.model}`);
 
-    // ── S1: PDF/HTML pair check ──
-    console.log('\nS1: PDF/HTML pair check…');
-    let cvText = '';
-    let pdfHtmlMatch = { match: true, issues: [] };
-
-    if (htmlPath && existsSync(htmlPath)) {
-      const { htmlToText } = await import('./rules.mjs');
-      const htmlContent = readFileSync(htmlPath, 'utf-8');
-      cvText = htmlToText ? htmlToText(htmlContent) : htmlContent.replace(/<[^>]+>/g, ' ');
-
-      const { extractPdfText, comparePdfAndHtml } = await import('./pdf-read.mjs');
-      try {
-        const pdfText = await extractPdfText(pdfPath);
-        pdfHtmlMatch = comparePdfAndHtml(pdfText, cvText);
-        if (!pdfHtmlMatch.match) {
-          console.warn(`⚠️  PDF/HTML mismatch (${pdfHtmlMatch.issues.length} issues)`);
-        } else {
-          console.log(`✅ PDF matches HTML (${pdfHtmlMatch.pageCount} pages)`);
-        }
-      } catch (err) {
-        console.warn(`⚠️  PDF extraction unavailable: ${err.message}`);
-      }
-    } else {
-      console.warn('⚠️  No HTML found — skipping PDF/HTML pair check');
-      // Extract from PDF directly
-      const { extractPdfText } = await import('./pdf-read.mjs');
-      try { cvText = await extractPdfText(pdfPath); } catch { cvText = ''; }
-    }
-
-    // ── S2: Deterministic rules ──
-    console.log('\nS2: Running deterministic rules…');
-    writeOpenRun({ ...runData, phase: 'rules' });
-
-    const { runAllRules } = await import('./rules.mjs');
-    const htmlContent = htmlPath && existsSync(htmlPath) ? readFileSync(htmlPath, 'utf-8') : '';
-    // R6 needs both the CV's HTML and a template to compare against
-    const rulesFindings = runAllRules(cvText, htmlContent, cvMd, { skipR6: !htmlPath || !existsSync(PATHS.template) });
-
-    const ruleErrors = rulesFindings.filter(f => f.severity === 'error');
-    const ruleWarnings = rulesFindings.filter(f => f.severity === 'warn');
-    console.log(`  ${ruleErrors.length} errors, ${ruleWarnings.length} warnings`);
-    if (ruleErrors.length > 0) {
-      for (const e of ruleErrors.slice(0, 5)) console.log(`  ❌ [${e.rule}] ${e.message}`);
-    }
-
-    // ── S3: PDF parse (page PNGs) ──
-    console.log('\nS3: Rendering PDF pages…');
-    writeOpenRun({ ...runData, phase: 'parse' });
-    let pagePngs = [];
+    // ── S3: page renders (once per run; used by reader facts) ──
     try {
       const { renderPdfPages } = await import('./pdf-read.mjs');
-      pagePngs = renderPdfPages(pdfPath, join(evDir, 'pages'));
-      console.log(`  ${pagePngs.length > 0 ? pagePngs.length + ' page PNGs' : 'page rendering unavailable (pdftoppm not found)'}`);
+      const pngs = renderPdfPages(pdfPath, join(evDir, 'pages'));
+      if (pngs.length === 0) console.log('  (page rendering unavailable — install poppler for page PNGs)');
     } catch (err) {
       console.warn(`  Page rendering skipped: ${err.message}`);
     }
 
-    // ── S4: LLM claim grader ──
-    console.log('\nS4: Grading claims…');
-    writeOpenRun({ ...runData, phase: 'grade' });
-
-    const { extractClaims, gradeClaims, secondOpinion } = await import('./grader.mjs');
-    const claims = extractClaims(cvText, htmlContent);
-    console.log(`  ${claims.length} claims extracted`);
-    const minClaims = parseInt(config.min_claims || '5', 10);
-    if (claims.length < minClaims) {
-      return finishError(`only ${claims.length} claims extracted (min_claims ${minClaims}) — the CV could not be read; nothing was graded`, evDir, runId, probe);
-    }
-
-    let gradeResult;
-    try {
-      gradeResult = await gradeClaims(claims, cvMd, config);
-    } catch (err) {
-      return finishError(`grader failed: ${err.message}`, evDir, runId, probe);
-    }
-
-    const ungraded = gradeResult.ledger.filter(c => c.outcome === 'error');
-    if (ungraded.length > 0) {
-      return finishError(`${ungraded.length} claim(s) could not be graded: ${ungraded[0].error}`, evDir, runId, probe, gradeResult.ledger);
-    }
-    if (gradeResult.plantedTotal === 0) {
-      return finishError('attention check did not run (no planted claims were graded)', evDir, runId, probe, gradeResult.ledger);
-    }
-    if (gradeResult.plantedMissRate > parseFloat(config.max_miss_rate || '0.2')) {
-      return finishError(`grader attention check failed (missed ${gradeResult.plantedMisses}/${gradeResult.plantedTotal} planted claims)`, evDir, runId, probe, gradeResult.ledger);
-    }
-
-    const failed = gradeResult.ledger.filter(c => c.outcome === 'fail');
-    const arguable = gradeResult.ledger.filter(c => c.outcome === 'arguable');
-    const passed = gradeResult.ledger.filter(c => c.outcome === 'pass');
-    console.log(`  Graded: ${passed.length} pass, ${failed.length} fail, ${arguable.length} arguable`);
-
-    // Second opinion on disputed claims
-    let secondOpinionResults = [];
-    if (failed.length > 0 || arguable.length > 0) {
-      console.log(`  Running second opinion on ${failed.length + arguable.length} disputed claims…`);
-      try {
-        const soResult = await secondOpinion([...failed, ...arguable], cvMd, config);
-        secondOpinionResults = Array.isArray(soResult?.result?.grades) ? soResult.result.grades : [];
-      } catch (err) {
-        console.warn(`  Second opinion failed: ${err.message}`);
-      }
-    }
-
-    // Reconcile: fail if both agree, owner-call if they disagree or either says arguable
-    const finalFailed = [];
-    const ownerCalls = [];
-    for (const claim of [...failed, ...arguable]) {
-      const soGrade = secondOpinionResults.find(g => String(g.id) === String(claim.id));
-      if (!soGrade) {
-        // No second opinion — treat as owner call
-        ownerCalls.push({ ...claim, reason: 'no-second-opinion' });
-        continue;
-      }
-      if (soGrade.supported === false && claim.outcome === 'fail') {
-        finalFailed.push({ ...claim, secondOpinion: soGrade });
-      } else {
-        ownerCalls.push({ ...claim, secondOpinion: soGrade, reason: 'disagreement' });
-      }
-    }
+    // ── S1–S4 ──
+    const a = await assess({ pdfPath, htmlPath, cvMd, config, runData });
+    if (a.error) return finishError(a.error, evDir, runId, probe, a.ledger);
 
     // ── S5: Reader facts (once, after truth passes) ──
-    // Only run reader facts if claim grading passed
-    let readerFacts = null;
-    let requirementMap = null;
-    let readerOpinion = null;
-    if (finalFailed.length === 0 && ownerCalls.length === 0) {
+    if (a.outcome === 'pass') {
       console.log('\nS5: Reader facts and alignment…');
       writeOpenRun({ ...runData, phase: 'read' });
-      // Reader facts would need a JD and page PNGs — skip if unavailable
-      console.log(`  (Reader facts require JD and page PNGs — save JD to ${rel(PATHS.jdsDir)}/ to enable)`);
+      console.log(`  (not implemented yet — planned for Phase 3)`);
     }
 
     // ── S6: Evidence and receipt ──
     console.log('\nS6: Writing evidence…');
     writeOpenRun({ ...runData, phase: 'prove' });
-
-    const evidenceData = {
-      runId,
-      outcome: (finalFailed.length > 0 || rulesFindings.filter(f => f.severity === 'error').length > 0) ? 'fail' : ownerCalls.length > 0 ? 'owner-call' : 'pass',
-      cvPdfHash: cvPdfHash,
-      cvHtmlHash: cvHtmlHash,
-      cvMdHash: cvMdHash,
-      rulesFindings,
-      claimLedger: gradeResult.ledger,
-      ownerCalls,
-      isolationProbe: probe,
-      servedModel: gradeResult.servedModel,
-      plantedMissRate: gradeResult.plantedMissRate,
-      tokenUsage: {
-        input: gradeResult.totalInputTokens,
-        output: gradeResult.totalOutputTokens,
-      },
-      config,
-    };
-
+    const evidenceData = buildEvidenceData(a, { runId, pdfPath, htmlPath, probe, config });
     const { writeEvidence, writeReceipt } = await import('./evidence.mjs');
     writeEvidence(evidenceData, evDir);
 
-    if (evidenceData.outcome === 'pass') {
+    if (a.outcome === 'pass') {
       writeReceipt(evidenceData, evDir);
       closeRun('pass');
       console.log(`\n✅ PASS — receipt issued: ${rel(join(evDir, 'receipt.json'))}`);
       process.exitCode = EXIT.pass;
-    } else if (evidenceData.outcome === 'owner-call') {
+    } else if (a.outcome === 'owner-call') {
       closeRun('owner-call');
-      console.log(`\n🟡 OWNER CALL — ${ownerCalls.length} claim(s) need your review:`);
-      for (const call of ownerCalls.slice(0, 5)) {
-        console.log(`  "${call.text.slice(0, 100)}"`);
-        console.log(`  Reason: ${call.reason || call.explanation || 'graders disagree'}`);
-      }
-      console.log(`\nReview these claims against your source and decide: keep, reword from the source, or delete.`);
+      printOwnerCalls(a.ownerCalls);
       process.exitCode = EXIT['owner-call'];
+    } else if (!reportOnly) {
+      process.exitCode = await runFixRounds({ pdfPath, htmlPath, cvMd, first: a, config, runId, runData, evDir, probe });
     } else {
-      // FAIL
-      if (!reportOnly) {
-        process.exitCode = await runFixRounds(pdfPath, htmlPath, cvMd, finalFailed, rulesFindings, config, runId, evDir);
-      } else {
-        closeRun('fail');
-        console.log(`\n❌ FAIL (report-only mode — no auto-fix):`);
-        for (const f of finalFailed.slice(0, 10)) {
-          console.log(`  "${f.text.slice(0, 100)}"`);
-          console.log(`  → ${f.fix || `delete or reword from ${basename(CV_MD_PATH)}`}`);
-        }
-        for (const e of rulesFindings.filter(f => f.severity === 'error').slice(0, 10)) {
-          console.log(`  [${e.rule}] ${e.message}`);
-        }
-        process.exitCode = EXIT.fail;
-      }
+      closeRun('fail');
+      console.log(`\n❌ FAIL (report-only mode — no auto-fix):`);
+      printFailures(a);
+      process.exitCode = EXIT.fail;
     }
 
   } catch (err) {
     return finishError(err.message, evDir, runId);
+  }
+}
+
+/**
+ * S1–S4 for one PDF/HTML pair: pair check, deterministic rules, claim grading,
+ * second opinion, reconciliation. Returns { error } when the CV could not be
+ * judged; otherwise { outcome, rulesFindings, gradeResult, finalFailed, ownerCalls, ... }.
+ * Used for the first grading and again after every fix round.
+ */
+async function assess({ pdfPath, htmlPath, cvMd, config, runData }) {
+  const { htmlToText, runAllRules } = await import('./rules.mjs');
+  const { extractPdfText, comparePdfAndHtml } = await import('./pdf-read.mjs');
+  const { extractClaims, gradeClaims, secondOpinion } = await import('./grader.mjs');
+
+  // ── S1: PDF/HTML pair check ──
+  console.log('\nS1: PDF/HTML pair check…');
+  const htmlContent = htmlPath && existsSync(htmlPath) ? readFileSync(htmlPath, 'utf-8') : '';
+  let pdfText = '';
+  try { pdfText = await extractPdfText(pdfPath); }
+  catch (err) { console.warn(`⚠️  PDF text extraction unavailable: ${err.message}`); }
+
+  let cvText;
+  let pdfHtmlMatch = null;
+  if (htmlContent) {
+    cvText = htmlToText(htmlContent);
+    if (pdfText) {
+      pdfHtmlMatch = comparePdfAndHtml(pdfText, cvText);
+      if (!pdfHtmlMatch.match) {
+        // The PDF is what gets sent; if it does not match the HTML we graded, nothing is proven
+        return { error: `PDF does not match its HTML (${pdfHtmlMatch.issues.filter(i => i.type === 'missing-phrase').length} phrase(s) missing) — rebuild the PDF from ${rel(htmlPath)}` };
+      }
+      console.log(`✅ PDF matches HTML (${pdfHtmlMatch.pageCount} page(s))`);
+    } else {
+      console.warn('⚠️  Could not read PDF text — grading the HTML only');
+    }
+  } else {
+    console.warn('⚠️  No HTML found — grading text extracted from the PDF');
+    cvText = pdfText;
+  }
+
+  // ── S2: Deterministic rules ──
+  console.log('\nS2: Running deterministic rules…');
+  writeOpenRun({ ...runData, phase: 'rules' });
+  // R6 needs both the CV's HTML and a template to compare against
+  const rulesFindings = runAllRules(cvText, htmlContent, cvMd, { skipR6: !htmlContent || !existsSync(PATHS.template) });
+  const ruleErrors = rulesFindings.filter(f => f.severity === 'error');
+  const ruleWarnings = rulesFindings.filter(f => f.severity === 'warn');
+  console.log(`  ${ruleErrors.length} errors, ${ruleWarnings.length} warnings`);
+  for (const e of ruleErrors.slice(0, 5)) console.log(`  ❌ [${e.rule}] ${e.message}`);
+
+  // ── S4: LLM claim grader ──
+  console.log('\nS4: Grading claims…');
+  writeOpenRun({ ...runData, phase: 'grade' });
+  const claims = extractClaims(cvText, htmlContent);
+  console.log(`  ${claims.length} claims extracted`);
+  const minClaims = parseInt(config.min_claims || '5', 10);
+  if (claims.length < minClaims) {
+    return { error: `only ${claims.length} claims extracted (min_claims ${minClaims}) — the CV could not be read; nothing was graded` };
+  }
+
+  let gradeResult;
+  try { gradeResult = await gradeClaims(claims, cvMd, config); }
+  catch (err) { return { error: `grader failed: ${err.message}` }; }
+
+  const ungraded = gradeResult.ledger.filter(c => c.outcome === 'error');
+  if (ungraded.length > 0) {
+    return { error: `${ungraded.length} claim(s) could not be graded: ${ungraded[0].error}`, ledger: gradeResult.ledger };
+  }
+  if (gradeResult.plantedTotal === 0) {
+    return { error: 'attention check did not run (no planted claims were graded)', ledger: gradeResult.ledger };
+  }
+  if (gradeResult.plantedMissRate > parseFloat(config.max_miss_rate || '0.2')) {
+    return { error: `grader attention check failed (missed ${gradeResult.plantedMisses}/${gradeResult.plantedTotal} planted claims)`, ledger: gradeResult.ledger };
+  }
+
+  const failed = gradeResult.ledger.filter(c => c.outcome === 'fail');
+  const arguable = gradeResult.ledger.filter(c => c.outcome === 'arguable');
+  const passed = gradeResult.ledger.filter(c => c.outcome === 'pass');
+  console.log(`  Graded: ${passed.length} pass, ${failed.length} fail, ${arguable.length} arguable`);
+
+  // Second opinion on disputed claims
+  let secondOpinionResults = [];
+  let secondOpinionModel = null;
+  if (failed.length > 0 || arguable.length > 0) {
+    console.log(`  Running second opinion on ${failed.length + arguable.length} disputed claims…`);
+    try {
+      const so = await secondOpinion([...failed, ...arguable], cvMd, config);
+      secondOpinionResults = Array.isArray(so?.result?.grades) ? so.result.grades : [];
+      secondOpinionModel = so.model;
+    } catch (err) {
+      console.warn(`  Second opinion failed: ${err.message}`);
+    }
+  }
+
+  // Reconcile: FAIL only when both graders reject; anything else disputed is an owner call
+  const finalFailed = [];
+  const ownerCalls = [];
+  for (const claim of [...failed, ...arguable]) {
+    const so = secondOpinionResults.find(g => String(g.id) === String(claim.id));
+    if (!so) ownerCalls.push({ ...claim, reason: 'no second opinion' });
+    else if (so.supported === false && claim.outcome === 'fail') finalFailed.push({ ...claim, secondOpinion: so });
+    else ownerCalls.push({ ...claim, secondOpinion: so, reason: 'graders disagree' });
+  }
+
+  const outcome = (finalFailed.length > 0 || ruleErrors.length > 0) ? 'fail'
+    : ownerCalls.length > 0 ? 'owner-call' : 'pass';
+
+  return { outcome, rulesFindings, gradeResult, finalFailed, ownerCalls, secondOpinionModel, pdfHtmlMatch };
+}
+
+function buildEvidenceData(a, { runId, pdfPath, htmlPath, probe, config, fixRounds = 0 }) {
+  return {
+    runId,
+    outcome: a.outcome,
+    cvPdfHash: hashFile(pdfPath),
+    cvHtmlHash: htmlPath ? hashFile(htmlPath) : null,
+    cvMdHash: hashFile(CV_MD_PATH),
+    rulesFindings: a.rulesFindings,
+    claimLedger: a.gradeResult.ledger,
+    ownerCalls: a.ownerCalls,
+    isolationProbe: probe,
+    servedModel: a.gradeResult.servedModel,
+    secondOpinionModel: a.secondOpinionModel,
+    plantedMissRate: a.gradeResult.plantedMissRate,
+    tokenUsage: { input: a.gradeResult.totalInputTokens, output: a.gradeResult.totalOutputTokens },
+    fixRounds,
+    config,
+  };
+}
+
+function printOwnerCalls(ownerCalls) {
+  console.log(`\n🟡 OWNER CALL — ${ownerCalls.length} claim(s) need your review:`);
+  for (const call of ownerCalls.slice(0, 10)) {
+    console.log(`  "${call.text.slice(0, 100)}"`);
+    console.log(`  Reason: ${call.reason}${call.explanation ? ` — ${call.explanation}` : ''}`);
+  }
+  console.log(`\nReview these claims against your source and decide: keep, reword from the source, or delete.`);
+}
+
+function printFailures(a) {
+  for (const f of a.finalFailed.slice(0, 10)) {
+    console.log(`  "${f.text.slice(0, 100)}"`);
+    console.log(`  → ${f.fix || `delete or reword from ${basename(CV_MD_PATH)}`}`);
+  }
+  for (const e of a.rulesFindings.filter(f => f.severity === 'error').slice(0, 10)) {
+    console.log(`  [${e.rule}] ${e.message}`);
   }
 }
 
@@ -673,146 +687,134 @@ async function finishError(reason, evDir, runId, probe = null, ledger = []) {
   process.exitCode = EXIT.error;
 }
 
-async function runFixRounds(pdfPath, htmlPath, cvMd, initialFailed, ruleErrors, config, runId, evDir) {
+/**
+ * Fix rounds: apply only fixes both graders agreed on (delete, or reword from the
+ * cited source lines), rebuild the PDF, then re-assess the rebuilt pair from
+ * scratch, second opinion included. Every change is logged to fix-rounds.json.
+ */
+async function runFixRounds({ pdfPath, htmlPath, cvMd, first, config, runId, runData, evDir, probe }) {
   const maxRounds = parseInt(config.max_fix_rounds || '3', 10);
-  let currentHtmlPath = htmlPath;
-  let round = 0;
+  const log = [];
+  const writeLog = () => writeFileSync(join(evDir, 'fix-rounds.json'), JSON.stringify(log, null, 2));
+  let current = first;
 
-  const { runAllRules } = await import('./rules.mjs');
-  const { extractClaims, gradeClaims, secondOpinion } = await import('./grader.mjs');
-  const { htmlToText } = await import('./rules.mjs');
-
-  // Keep the original HTML so every auto-fix can be reviewed and undone
-  if (htmlPath && existsSync(htmlPath)) {
-    const backup = join(evDir, `${basename(htmlPath, '.html')}.before-fix.html`);
-    if (!existsSync(backup)) writeFileSync(backup, readFileSync(htmlPath));
-    console.log(`  Original HTML saved: ${rel(backup)}`);
+  if (!htmlPath || !existsSync(htmlPath)) {
+    closeRun('fail');
+    console.log('\n❌ FAIL — no HTML to fix. Edit the CV yourself:');
+    printFailures(first);
+    return EXIT.fail;
   }
 
-  for (round = 1; round <= maxRounds; round++) {
+  // Keep the original HTML so every auto-fix can be reviewed and undone
+  const backup = join(evDir, `${basename(htmlPath, '.html')}.before-fix.html`);
+  if (!existsSync(backup)) writeFileSync(backup, readFileSync(htmlPath));
+  console.log(`\n  Original HTML saved: ${rel(backup)}`);
+
+  for (let round = 1; round <= maxRounds; round++) {
     console.log(`\n🔧 Fix round ${round}/${maxRounds}…`);
     writeOpenRun({ ...readOpenRun(), phase: `fix-${round}` });
 
-    if (!currentHtmlPath || !existsSync(currentHtmlPath)) {
-      console.error('❌ No HTML to fix — cannot auto-fix');
-      break;
-    }
+    let html = readFileSync(htmlPath, 'utf-8');
+    const changes = [];
 
-    let html = readFileSync(currentHtmlPath, 'utf-8');
-    const { htmlToText: h2t } = await import('./rules.mjs');
-    const cvText = h2t ? h2t(html) : html.replace(/<[^>]+>/g, ' ');
-
-    // Auto-fix: apply fixes that both graders agree on
-    const allFailed = [...initialFailed];
-    let changed = false;
-
-    for (const claim of allFailed) {
+    for (const claim of current.finalFailed) {
+      const escaped = claim.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       if (!claim.fix || claim.fix === 'delete') {
-        // Delete the claim — find and remove the bullet
-        const escaped = claim.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const lineRe = new RegExp(`<li[^>]*>[^<]*${escaped}[^<]*<\\/li>`, 'gi');
-        const newHtml = html.replace(lineRe, '');
-        if (newHtml !== html) {
-          html = newHtml;
-          changed = true;
+        // A list item goes whole; a skill tag goes with its separator; other text goes alone
+        let next = html.replace(new RegExp(`<li[^>]*>[^<]*${escaped}[^<]*<\\/li>`, 'gi'), '');
+        if (next === html && claim.type === 'tag') {
+          next = html.replace(new RegExp(`\\s*[,·|;•]\\s*${escaped}(?![\\w-])`), '');
+          if (next === html) next = html.replace(new RegExp(`(?<![\\w-])${escaped}\\s*[,·|;•]\\s*`), '');
+        }
+        if (next === html && claim.type !== 'tag') next = html.replace(new RegExp(`\\s*${escaped}`), '');
+        if (next !== html) {
+          html = next;
+          changes.push({ action: 'delete', before: claim.text });
           console.log(`  Deleted: "${claim.text.slice(0, 60)}"`);
         }
-      } else if (claim.fix && claim.citedLines?.length > 0) {
-        // Replace with fix text — verify it comes from cited lines
-        const fixText = claim.fix;
-        const citedContent = claim.verbatimQuotes?.join(' ') || '';
-        const fixWords = fixText.toLowerCase().split(/\s+/).filter(w => w.length > 4);
-        const allFromSource = fixWords.every(w => citedContent.toLowerCase().includes(w) || cvMd.toLowerCase().includes(w));
-
-        if (allFromSource) {
-          const escaped = claim.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const newHtml = html.replace(new RegExp(escaped, 'g'), fixText);
-          if (newHtml !== html) {
-            html = newHtml;
-            changed = true;
-            console.log(`  Fixed: "${claim.text.slice(0, 60)}" → "${fixText.slice(0, 60)}"`);
-          }
-        } else {
-          console.log(`  Skipped (fix contains non-source words): "${claim.text.slice(0, 60)}"`);
-        }
+        continue;
+      }
+      // A rewrite may only use words from the cited lines (or elsewhere in the source)
+      const cited = (claim.verbatimQuotes || []).join(' ').toLowerCase();
+      const source = cvMd.toLowerCase();
+      const outside = claim.fix.toLowerCase().split(/\s+/).map(w => w.replace(/^\W+|\W+$/g, ''))
+        .filter(w => w.length > 3 && !cited.includes(w) && !source.includes(w));
+      if (outside.length > 0) {
+        changes.push({ action: 'rejected', before: claim.text, proposed: claim.fix, reason: `words not in source: ${outside.join(', ')}` });
+        console.log(`  Rejected rewrite (not in source: ${outside.join(', ')}): "${claim.text.slice(0, 60)}"`);
+        continue;
+      }
+      const next = html.replace(new RegExp(escaped, 'g'), () => claim.fix);
+      if (next !== html) {
+        html = next;
+        changes.push({ action: 'reword', before: claim.text, after: claim.fix });
+        console.log(`  Reworded: "${claim.text.slice(0, 60)}" → "${claim.fix.slice(0, 60)}"`);
       }
     }
+    log.push({ round, changes });
+    writeLog();
 
-    if (!changed) {
-      console.log('  No auto-fixable changes — escalating to OWNER CALL');
+    if (!changes.some(c => c.action !== 'rejected')) {
       closeRun('owner-call', { fixRounds: round });
+      console.log('  No auto-fixable changes — these need your decision:');
+      printFailures(current);
       return EXIT['owner-call'];
     }
 
-    // Write fixed HTML
-    writeFileSync(currentHtmlPath, html);
+    writeFileSync(htmlPath, html);
 
-    // Regenerate PDF with the project's own build command
+    // Rebuild the PDF with the project's own command
     if (!REGENERATE_CMD) {
       closeRun('owner-call', { fixRounds: round, error: 'no-regenerate-cmd' });
-      console.log(`\n🟡 Fixed HTML written to ${rel(currentHtmlPath)}, but no regenerate_cmd is set in .cv-gate.yml.`);
+      console.log(`\n🟡 Fixed HTML written to ${rel(htmlPath)} (original: ${rel(backup)}), but no regenerate_cmd is set in .cv-gate.yml.`);
       console.log('   Rebuild the PDF yourself, then run /cv-gate again to re-grade.');
       return EXIT['owner-call'];
     }
-    const pdfName = basename(pdfPath, '.pdf');
     // Placeholders are shell-quoted: file names are untrusted input
     const cmd = REGENERATE_CMD
-      .replaceAll('{name}', shellQuote(pdfName))
+      .replaceAll('{name}', shellQuote(basename(pdfPath, '.pdf')))
       .replaceAll('{pdf}', shellQuote(pdfPath))
-      .replaceAll('{html}', shellQuote(currentHtmlPath));
+      .replaceAll('{html}', shellQuote(htmlPath));
     console.log(`  Regenerating PDF: ${cmd}`);
     const { spawnSync } = await import('child_process');
-    const pdfResult = spawnSync(cmd, {
-      cwd: PROJECT_DIR,
-      shell: true,
-      encoding: 'utf-8',
-      timeout: 120000,
-    });
-    if (pdfResult.status !== 0) {
-      console.error(`  ❌ PDF regeneration failed: ${pdfResult.stderr}`);
-      break;
+    const built = spawnSync(cmd, { cwd: PROJECT_DIR, shell: true, encoding: 'utf-8', timeout: 120000 });
+    if (built.status !== 0) {
+      closeRun('error', { error: 'regenerate-failed', fixRounds: round });
+      console.error(`\n⛔ ERROR — PDF rebuild failed: ${(built.stderr || '').trim().slice(0, 500)}`);
+      console.error(`   Fixed HTML is in ${rel(htmlPath)}; original in ${rel(backup)}.`);
+      return EXIT.error;
     }
 
-    // Re-grade from scratch
-    const newHtml = readFileSync(currentHtmlPath, 'utf-8');
-    const newCvText = h2t ? h2t(newHtml) : newHtml.replace(/<[^>]+>/g, ' ');
-    const newFindings = runAllRules(newCvText, newHtml, cvMd, { skipR6: !existsSync(PATHS.template) });
-    const newClaims = extractClaims(newCvText, newHtml);
-    const newGrade = await gradeClaims(newClaims, cvMd, config);
+    // Re-assess the rebuilt PDF + HTML from scratch
+    const a = await assess({ pdfPath, htmlPath, cvMd, config, runData });
+    if (a.error) {
+      await finishError(a.error, evDir, runId, probe, a.ledger);
+      return EXIT.error;
+    }
 
-    const stillFailed = newGrade.ledger.filter(c => c.outcome === 'fail');
-    const stillArguable = newGrade.ledger.filter(c => c.outcome === 'arguable');
+    const { writeEvidence, writeReceipt } = await import('./evidence.mjs');
+    const evidenceData = buildEvidenceData(a, { runId, pdfPath, htmlPath, probe, config, fixRounds: round });
+    writeEvidence(evidenceData, evDir);
 
-    if (stillFailed.length === 0 && stillArguable.length === 0 && newFindings.filter(f => f.severity === 'error').length === 0) {
-      // PASS after fix
-      const evidenceData = {
-        runId,
-        outcome: 'pass',
-        cvPdfHash: hashFile(pdfPath),
-        cvHtmlHash: hashFile(currentHtmlPath),
-        cvMdHash: hashFile(CV_MD_PATH),
-        rulesFindings: newFindings,
-        claimLedger: newGrade.ledger,
-        servedModel: newGrade.servedModel,
-        fixRounds: round,
-        tokenUsage: { input: newGrade.totalInputTokens, output: newGrade.totalOutputTokens },
-      };
-      const { writeEvidence, writeReceipt } = await import('./evidence.mjs');
-      writeEvidence(evidenceData, evDir);
+    if (a.outcome === 'pass') {
       writeReceipt(evidenceData, evDir);
       closeRun('pass', { fixRounds: round });
-      console.log(`\n✅ PASS after ${round} fix round(s) — receipt issued`);
+      console.log(`\n✅ PASS after ${round} fix round(s) — receipt issued. Changes: ${rel(join(evDir, 'fix-rounds.json'))}`);
       return EXIT.pass;
     }
-
-    initialFailed = stillFailed;
-    console.log(`  After round ${round}: ${stillFailed.length} still failing, ${stillArguable.length} arguable`);
+    if (a.outcome === 'owner-call') {
+      closeRun('owner-call', { fixRounds: round });
+      printOwnerCalls(a.ownerCalls);
+      return EXIT['owner-call'];
+    }
+    current = a;
+    console.log(`  After round ${round}: ${a.finalFailed.length} claim(s) still failing`);
   }
 
-  // Three rounds exhausted
-  closeRun('fail', { fixRounds: round - 1 });
-  console.log(`\n❌ FAIL — ${maxRounds} fix rounds exhausted. Manual review needed.`);
-  console.log(`Evidence: ${rel(evDir)}/`);
+  closeRun('fail', { fixRounds: maxRounds });
+  console.log(`\n❌ FAIL — ${maxRounds} fix rounds exhausted. Manual review needed:`);
+  printFailures(current);
+  console.log(`Evidence: ${rel(evDir)}/ (changes in fix-rounds.json, original HTML in ${basename(backup)})`);
   return EXIT.fail;
 }
 

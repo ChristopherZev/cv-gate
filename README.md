@@ -20,12 +20,12 @@ Existing provenance gates check whether a number exists *anywhere* in the source
 
 ```
 S0  self-test + isolation probe   deterministic fixtures pass; grader token count verified
-S1  PDF / HTML pair check          stale PDF caught before grading
+S1  PDF / HTML pair check          stale PDF → ERROR before grading
 S2  deterministic rules (R0–R7)   no model; covers skills, certs, cadence, vocab, layout
 S3  PDF page render                page PNGs for reader facts (requires pdftoppm)
 S4  LLM claim grader               Opus 5.5 per claim; Sonnet 5.5 second opinion on disputed
-S5  reader facts + alignment       given page image and JD; advisory + facts block
-S6  evidence + receipt             sha256 of PDF/HTML/source/prompts; claim ledger
+S5  reader facts + alignment       planned (Phase 3): page image + JD; advisory
+S6  evidence + receipt             sha256 of PDF/HTML/source/prompts/ledger; claim ledger
 ```
 
 Each stage is a checkpoint. A failure exits with an outcome and writes evidence. Nothing is silently passed.
@@ -70,10 +70,10 @@ The gate expects, relative to your project root:
 |---|---|---|
 | Master CV (source of truth) | `cv.md` | yes |
 | Finished CVs | `output/cv-*.pdf` | yes |
-| HTML each PDF was built from | same folder as the PDF, `output/tmp/`, or `output/` | recommended |
+| HTML each PDF was built from (same name, `.html`) | same folder as the PDF, or `html_dirs` | recommended |
 | Contact info for R2 | `config/profile.yml` (`email:`, `linkedin:`) | no |
 | CV HTML template for R6 | `templates/cv-template.html` | no |
-| Application tracker | `data/applications.md` | no |
+| Application tracker (sent CVs become report-only) | `data/applications.md` | no |
 
 If your layout differs, copy the example config to your project root and edit it:
 
@@ -161,9 +161,9 @@ Rules run before the LLM grader. They are pure functions with regression fixture
 | Rule | What it checks |
 |---|---|
 | R0 | Optional: runs your pipeline's own checks from `pipeline_gates` (read-only import); skipped if none configured |
-| R1 | Skills section: no additions, renames, or moves vs. source. Certifications: every title in source's `#### Certifications` section. Education: source entries only. |
+| R1 | Every item in the CV's Skills section appears somewhere in the source. Every certification is in the source's `#### Certifications` section (if the source has none, any listed certification fails). |
 | R2 | Email and LinkedIn from `profile_file` appear on the CV (skipped if no profile) |
-| R3 | Vocabulary diff: new acronym, digit-bearing, or mid-sentence capitalized term → must-judge |
+| R3 | New acronym (`GDPR`) or digit-bearing term (`S3`, `EC2`) not in the source → FAIL. Allow extras with `r3_allow` in `.cv-gate.yml`. |
 | R4 | "N+ years" clause adds no content word missing from source's tenure sentence |
 | R5 | A cadence word (weekly, monthly, quarterly) must be paired in source with the same forum |
 | R6 | Only CSS class names from `template_file` (or the CV's own `<style>` block) used |
@@ -190,9 +190,9 @@ Rules run before the LLM grader. They are pure functions with regression fixture
 
 ## Fix Rounds
 
-Only findings the script can verify deterministically, or that both graders agree on, are auto-fixed: delete the claim or replace it with wording from the cited lines. The script then checks the diff — every changed sentence must be a deletion or built from cited-line words. The CV is regenerated with your `regenerate_cmd`, and grading starts again from scratch. Three failed rounds → final failure recorded with a before/after diff.
+After `cutover_date`, claims both graders reject are auto-fixed: the claim is deleted, or replaced with the grader's wording when every word of it is in the source. Other rewrites are rejected and logged. The PDF is rebuilt with your `regenerate_cmd` and the rebuilt pair is assessed again from scratch, second opinion included. Every change is logged to `fix-rounds.json`. After `max_fix_rounds` failed rounds the result is FAIL. Rule failures are never auto-fixed. Details: [references/fix-rounds.md](references/fix-rounds.md).
 
-**Already-sent CVs are never touched.** Tracker row `Applied` or later → report-only mode, enforced in the script. Before the first fix round the original HTML is saved to the evidence folder as `<name>.before-fix.html`. Placeholders in `regenerate_cmd` are shell-quoted.
+**Already-sent CVs are never touched.** If a tracker line names the CV (its file name, or its company-role slug) and has a status from `tracker_statuses` as a whole cell or word, the run is report-only, enforced in the script. Before the first fix round the original HTML is saved to the evidence folder as `<name>.before-fix.html`. Placeholders in `regenerate_cmd` are shell-quoted.
 
 ---
 
@@ -220,9 +220,9 @@ The rubric states principles with examples. It does not accumulate incident patc
 
 **Why corrections become code rules, not prompt additions.** A prompt patch exists only in the rubric string. It can't be tested in isolation, can't be bisected, and disappears if the prompt is rewritten. A code rule with a fixture fails deterministically when it regresses, runs in under 50ms, and survives prompt rewrites.
 
-**Why the Stop hook lives in `settings.local.json`.** A frontmatter hook doesn't exist until the skill is invoked — it can't trigger the skill. The Stop hook runs at every turn end and checks whether a CV written during this session has a receipt. `cutover_date` in `config.yml` gates this: the hook is a no-op until the grader has been calibrated against human labels.
+**Why the Stop hook lives in `settings.local.json`.** A frontmatter hook doesn't exist until the skill is invoked — it can't trigger the skill. The Stop hook runs at every turn end and blocks while any CV in `output_dir` lacks a valid receipt (set `skip_numbered_cvs` to ignore batch-numbered CVs). `cutover_date` in `config.yml` gates this: the hook is a no-op until the grader has been calibrated against human labels.
 
-**Why the source is frozen during a run.** A motivated builder could edit the master CV to retroactively support a claim, then re-run the gate. The guard hook blocks edits to the source, `.cv-gate.yml`, skill folder, and evidence directory while a run is open. Receipt hashes catch shell writes that bypass the hook.
+**Why the source is frozen during a run.** A motivated builder could edit the master CV to retroactively support a claim, then re-run the gate. The guard hook blocks edits to the source, the CV being graded, `.cv-gate.yml`, skill folder, and evidence directory while a run is open. A receipt is valid only while both the PDF and the source still match its hashes, which catches shell writes that bypass the hook.
 
 ---
 
@@ -230,8 +230,8 @@ The rubric states principles with examples. It does not accumulate incident patc
 
 The gate ships with `cutover_date: "2099-01-01"`. Until that date every run is report-only (no auto-fix) and the Stop hook never blocks. Set it only after:
 
-1. ~40 human-confirmed labels (agree / disagree / arguable) on real grader output
-2. Precision, recall, and false-alarm rate measured on a held-out split
+1. ~40 human-confirmed labels on real grader output, in `<data_dir>/labelled-set.jsonl` (format in `scripts/eval.mjs`)
+2. Precision, recall, and false-alarm rate measured on a held-out split: `node .claude/skills/cv-gate/scripts/eval.mjs` from the project root
 3. Two baselines must behave: a CV of verbatim source lines passes; an empty source supports nothing
 4. User manually updates `cutover_date` to today
 
@@ -269,7 +269,7 @@ cv-gate/
     model-call.mjs         isolated claude -p wrapper + isolation probe
     pdf-read.mjs           PDF text extraction with fallback chain
     evidence.mjs           receipt + evidence HTML generation
-    eval.mjs               Phase 1 eval: precision/recall/F1 on labelled set
+    eval.mjs               eval CLI: precision/recall/F1 on your labelled set
   prompts/
     grader.json            rubric + JSON schema
     second-opinion.json    second-grader rubric
@@ -282,8 +282,12 @@ cv-gate/
     identity-pass.json     verbatim source contact line → PASS
   references/
     definition-of-good.md  G1–G10 proof properties
-    fix-rounds.md          fix round diff rules
+    fix-rounds.md          fix round rules and evidence
+  docs/
+    case-study.md          why the gate exists, worked example
 ```
+
+Each graded CV gets an evidence folder (`<evidence_dir>/<cv name>/`): `claim-ledger.json`, `rules-findings.json`, `isolation-probe.json`, `evidence.html`, and on PASS `receipt.json` (hashes of PDF, HTML, source, prompts, ledger and rule findings; model IDs; token usage). Fix rounds add `fix-rounds.json` and `<name>.before-fix.html`.
 
 ---
 

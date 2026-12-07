@@ -11,7 +11,7 @@ cv_prefix: "cv-"
 
 # Where to find the HTML each PDF was built from (comma-separated).
 # The PDF's own folder is always searched first.
-html_dirs: "output/tmp,output"
+html_dirs: "output"
 
 # Gate outputs: receipts and evidence per CV, plus run state and learned rules.
 evidence_dir: "output/evidence"
@@ -21,6 +21,8 @@ data_dir: "data/cv-gate"
 profile_file: "config/profile.yml"          # R2: email / linkedin must appear on the CV
 template_file: "templates/cv-template.html"  # R6: allowed CSS classes
 tracker_file: "data/applications.md"         # Applied+ rows → report-only mode
+tracker_statuses: "Applied,Responded,Interview,Offer,Rejected,Declined,Withdrawn"
+skip_numbered_cvs: false                     # true = ignore cv-<number>-… batch CVs
 jds_dir: "jds"                               # job descriptions for reader facts
 
 # Optional: your own checks, run as rule R0. Comma-separated ES modules exporting
