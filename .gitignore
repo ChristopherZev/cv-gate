@@ -1,5 +1,86 @@
+# ── Dependencies ──────────────────────────────
 node_modules/
-*.log
+.pnpm-store/
+.npm/
+.yarn/
+
+# ── Secrets & credentials ─────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+*.gpg
+*.asc
+secrets.*
+*secret*.json
+*secrets*.yml
+*secrets*.yaml
+credentials*
+*.credentials
+service-account*.json
+.npmrc
+.netrc
+.aws/
+.gcloud/
+.anthropic/
+*.token
+token.json
+
+# ── Personal data (CVs, job descriptions, evidence) ──
 data/
 output/
-.env*
+evidence/
+receipt.json
+learned-rules.json
+cv.md
+cv-*.pdf
+cv-*.html
+*.docx
+*.doc
+*.pdf
+!docs/**/*.pdf
+
+# ── Claude Code local state ───────────────────
+.claude/settings.local.json
+.claude/*.local.*
+CLAUDE.local.md
+
+# ── Logs & debug ──────────────────────────────
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ── Temp & cache ──────────────────────────────
+tmp/
+temp/
+.cache/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# ── OS junk ───────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+desktop.ini
+
+# ── Editors ───────────────────────────────────
+.vscode/
+.idea/
+*.code-workspace
