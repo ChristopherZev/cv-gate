@@ -38,11 +38,8 @@ export async function extractPdfText(pdfPath) {
   const result = spawnSync('pdftotext', ['-layout', pdfPath, '-'], { encoding: 'utf-8', timeout: 30000 });
   if (result.status === 0) return result.stdout;
 
-  // Fallback: strings (least accurate)
-  const strings = spawnSync('strings', [pdfPath], { encoding: 'utf-8', timeout: 10000 });
-  if (strings.status === 0) return strings.stdout;
-
-  throw new Error('No PDF text extraction method available. Install pdfjs-dist: npm install --prefix ' + SKILL_DIR);
+  // No `strings` fallback: raw PDF bytes are not CV text, and grading them proves nothing
+  throw new Error(`no PDF reader available. Run: npm install --prefix "${SKILL_DIR}" (or install poppler for pdftotext)`);
 }
 
 async function extractWithPdfjs(pdfPath, pdfjsPath) {

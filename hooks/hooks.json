@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/cv-gate.mjs\" --hook --opt-in"
+          }
+        ]
+      }
+    ]
+  }
+}

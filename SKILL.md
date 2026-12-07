@@ -9,7 +9,7 @@ hooks:
     - matcher: "Edit|Write|NotebookEdit"
       hooks:
         - type: command
-          command: 'f="${CLAUDE_PROJECT_DIR}/.claude/skills/cv-gate/scripts/cv-gate.mjs"; [ -f "$f" ] || f="$HOME/.claude/skills/cv-gate/scripts/cv-gate.mjs"; node "$f" --guard-check'
+          command: 'f="${CLAUDE_PLUGIN_ROOT}/scripts/cv-gate.mjs"; [ -f "$f" ] || f="${CLAUDE_PROJECT_DIR}/.claude/skills/cv-gate/scripts/cv-gate.mjs"; [ -f "$f" ] || f="$HOME/.claude/skills/cv-gate/scripts/cv-gate.mjs"; node "$f" --guard-check'
 ---
 
 !`node "${CLAUDE_SKILL_DIR}/scripts/cv-gate.mjs" --preflight`
@@ -69,7 +69,7 @@ The script prints the outcome and exits with its code:
 
 Evidence for every run is in the CV's evidence folder (`evidence.html`, `claim-ledger.json`). For what each guarantee means, see [references/definition-of-good.md](references/definition-of-good.md); for fix-round rules, [references/fix-rounds.md](references/fix-rounds.md).
 
-If PDF text extraction fails, install the skill's dependency:
+If the gate reports it cannot read the PDF ("no PDF reader available"), install the skill's dependency and run it again:
 ```
 npm install --prefix "${CLAUDE_SKILL_DIR}"
 ```

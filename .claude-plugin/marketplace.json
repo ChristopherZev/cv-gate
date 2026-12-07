@@ -1,0 +1,15 @@
+{
+  "name": "cv-gate-marketplace",
+  "description": "CV Gate: an antagonist grader that fact-checks tailored CVs against your master CV.",
+  "owner": {
+    "name": "ChristopherZev",
+    "url": "https://github.com/ChristopherZev"
+  },
+  "plugins": [
+    {
+      "name": "cv-gate",
+      "source": "./",
+      "description": "Antagonist CV grader: an isolated Claude grades a tailored CV against the candidate's source document."
+    }
+  ]
+}

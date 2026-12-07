@@ -17,6 +17,9 @@ effort: "medium"
 # never blocks. Set to today once you have checked the gate on your CVs.
 cutover_date: "2099-01-01"
 
+# Plugin installs only: let the plugin's Stop hook act in this project
+stop_hook: false
+
 # Fix round limit
 max_fix_rounds: 3
 

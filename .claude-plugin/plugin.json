@@ -1,0 +1,11 @@
+{
+  "name": "cv-gate",
+  "displayName": "CV Gate",
+  "version": "0.2.0",
+  "description": "Antagonist CV grader: an isolated Claude grades a tailored CV against the candidate's source document, proves nothing was fabricated, and issues a receipt.",
+  "author": { "name": "ChristopherZev", "url": "https://github.com/ChristopherZev" },
+  "homepage": "https://github.com/ChristopherZev/cv-gate",
+  "repository": "https://github.com/ChristopherZev/cv-gate",
+  "license": "MIT",
+  "keywords": ["cv", "resume", "fact-check", "grader", "provenance"]
+}

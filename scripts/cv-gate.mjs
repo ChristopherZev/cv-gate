@@ -285,6 +285,9 @@ async function runHookCheck() {
   try { payload = JSON.parse(input || '{}'); } catch {}
   if (payload.stop_hook_active === true || process.env.stop_hook_active === 'true') process.exit(0);
 
+  // The plugin's Stop hook runs in every project; it acts only where the project opted in
+  if (process.argv.includes('--opt-in') && !/^(true|yes|1)$/i.test(String(loadConfig().stop_hook || ''))) process.exit(0);
+
   if (beforeCutover()) process.exit(0);
 
   const openRun = expireStaleRun();
@@ -543,24 +546,21 @@ async function assess({ pdfPath, htmlPath, cvMd, config, runData }) {
   // ── S1: PDF/HTML pair check ──
   console.log('\nS1: PDF/HTML pair check…');
   const htmlContent = htmlPath && existsSync(htmlPath) ? readFileSync(htmlPath, 'utf-8') : '';
+  // The PDF is what gets sent: if it cannot be read, nothing about it is proven
   let pdfText = '';
   try { pdfText = await extractPdfText(pdfPath); }
-  catch (err) { console.warn(`⚠️  PDF text extraction unavailable: ${err.message}`); }
+  catch (err) { return { error: `cannot read the PDF: ${err.message}` }; }
+  if (pdfText.trim().length < 50) return { error: 'the PDF has no extractable text (scanned image or empty)' };
 
   let cvText;
   let pdfHtmlMatch = null;
   if (htmlContent) {
     cvText = htmlToText(htmlContent);
-    if (pdfText) {
-      pdfHtmlMatch = comparePdfAndHtml(pdfText, cvText);
-      if (!pdfHtmlMatch.match) {
-        // The PDF is what gets sent; if it does not match the HTML we graded, nothing is proven
-        return { error: `PDF does not match its HTML (${pdfHtmlMatch.issues.filter(i => i.type === 'missing-phrase').length} phrase(s) missing) — rebuild the PDF from ${rel(htmlPath)}` };
-      }
-      console.log(`✅ PDF matches HTML (${pdfHtmlMatch.pageCount} page(s))`);
-    } else {
-      console.warn('⚠️  Could not read PDF text — grading the HTML only');
+    pdfHtmlMatch = comparePdfAndHtml(pdfText, cvText);
+    if (!pdfHtmlMatch.match) {
+      return { error: `PDF does not match its HTML (${pdfHtmlMatch.issues.filter(i => i.type === 'missing-phrase').length} phrase(s) missing) — rebuild the PDF from ${rel(htmlPath)}` };
     }
+    console.log(`✅ PDF matches HTML (${pdfHtmlMatch.pageCount} page(s))`);
   } else {
     console.warn('⚠️  No HTML found — grading text extracted from the PDF');
     cvText = pdfText;

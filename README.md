@@ -43,24 +43,36 @@ Each stage is a checkpoint. A failure exits with an outcome and writes evidence.
 
 ## Install in Your Project
 
-cv-gate is a standard Claude Code skill. It works with any CV workflow that produces a PDF (and ideally the HTML it was built from) next to a master CV in Markdown.
+cv-gate is a Claude Code skill, also packaged as a plugin. It works with any CV workflow that produces a PDF (and ideally the HTML it was built from) next to a master CV in Markdown.
 
 ### Requirements
 
 - [Claude Code](https://code.claude.com), a recent version whose `claude -p` supports `--safe-mode`, `--restricted` and `--tools` (tested with 2.1.337). The grader runs as an isolated `claude -p` call using your existing login. Each run makes Opus and Sonnet calls billed to your account.
-- Node.js 18+
-- Optional: `pdftotext` / `pdftoppm` (poppler) as PDF fallbacks and for page renders
+- Node.js 20+
+- A PDF reader: the skill's `pdfjs-dist` dependency (installed below), or poppler's `pdftotext`. Without one the gate stops with ERROR. Poppler's `pdftoppm` also enables page renders.
 
 ### 1. Add the skill
 
-Project-level (recommended — the gate is tied to one CV project):
+Pick one.
+
+**As a plugin** (all your projects; updates with `/plugin update`):
+
+```
+/plugin install cv-gate --marketplace ChristopherZev/cv-gate
+```
+
+On older Claude Code: `/plugin marketplace add ChristopherZev/cv-gate`, then `/plugin install cv-gate@cv-gate-marketplace`. The skill is then `/cv-gate:cv-gate`. Plugins do not run `npm install`; the first time `/cv-gate:cv-gate` cannot read a PDF, it tells Claude to install the PDF dependency into the plugin folder, or install poppler yourself. Plugin updates replace that folder, so this can happen again after an update.
+
+**As a project skill** (the gate is tied to one CV project):
 
 ```bash
 git clone https://github.com/ChristopherZev/cv-gate .claude/skills/cv-gate
 npm install --prefix .claude/skills/cv-gate
 ```
 
-Or user-level, for all projects: clone into `~/.claude/skills/cv-gate` instead. The guard hook checks both locations.
+**As a personal skill** (all projects): clone into `~/.claude/skills/cv-gate` instead, and run `npm install` there.
+
+The edit guard finds the skill in any of these locations.
 
 ### 2. Point it at your files
 
@@ -89,7 +101,7 @@ Every key is documented in [`.cv-gate.example.yml`](.cv-gate.example.yml). Keep 
 
 - **Auto-fix rebuilds.** Set `regenerate_cmd` (e.g. `node generate-pdf.mjs {name}`) so fix rounds can rebuild the PDF after editing the HTML. Without it, the gate writes the fixed HTML and asks you to rebuild.
 - **Your own checks (R0).** Set `pipeline_gates` to ES modules exporting `checkVariant(cvText, cvMd)` and/or `checkLayout(cvHtml, cvMd)`, each returning `{ errors: [], warnings: [] }`. A configured module that fails to import is an error, never a silent skip.
-- **Stop hook.** To be reminded at the end of every turn when a CV has no receipt, add to `.claude/settings.local.json`:
+- **Stop hook.** To be reminded at the end of every turn when a CV has no receipt: with the plugin, add `stop_hook: true` to the project's `.cv-gate.yml` (the plugin's hook does nothing in projects that have not opted in). With a skill install, add to `.claude/settings.local.json`:
 
 ```json
 {
@@ -243,7 +255,7 @@ This prevents the gate from auto-fixing correct claims before calibration.
 
 | Component | Technology |
 |---|---|
-| Gate script | Node.js 18+ ESM; one dependency (`pdfjs-dist`) |
+| Gate script | Node.js 20+ ESM; one dependency (`pdfjs-dist`) |
 | PDF extraction | `pdfjs-dist` (local) → `pdftotext` → `strings` fallback |
 | Isolated grader | `claude -p` with isolation flags, from an empty temp dir, via `spawnSync` |
 | PDF/page render | `pdftoppm` (optional; needed for S5 reader facts) |
@@ -258,9 +270,14 @@ This prevents the gate from auto-fixing correct claims before calibration.
 ```
 cv-gate/
   SKILL.md                 skill contract, guard hook declaration, preflight line
+  .claude-plugin/          plugin.json + marketplace.json (plugin install)
+  hooks/hooks.json         plugin Stop hook (acts only where stop_hook: true)
+  .github/workflows/       CI: syntax, rules and fixture self-tests on Node 20/22/24
+  LICENSE                  MIT
+  CHANGELOG.md             release notes
   config.yml               defaults: pinned model IDs, cutover_date, limits, paths
   .cv-gate.example.yml     per-project override template (copy to project root)
-  package.json             pdfjs-dist only
+  package.json             pdfjs-dist only; `npm test` runs the self-tests
   scripts/
     cv-gate.mjs            gate state machine (S0–S6), run lifecycle, fix rounds
     paths.mjs              project root + config resolution, all read/write paths
@@ -298,3 +315,9 @@ Each graded CV gets an evidence folder (`<evidence_dir>/<cv name>/`): `claim-led
 - ⬜ **Phase 2** — Gate: human labels, eval report, activate `cutover_date`, fix rounds
 - ⬜ **Phase 3** — Reader: page PNGs, reader facts, alignment map, evidence screenshot
 - ⬜ **Phase 4** — Trigger: `cutover_date` update, `/cv-gate-learn` integration, escape capture
+
+---
+
+## License
+
+[MIT](LICENSE)

@@ -1,10 +1,21 @@
 {
   "name": "cv-gate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
-  "description": "CV antagonist gate — skill-local dependencies",
+  "description": "Antagonist CV grader: an isolated Claude grades a tailored CV against the candidate's source document",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ChristopherZev/cv-gate.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node scripts/rules.mjs && node scripts/cv-gate.mjs --self-test"
+  },
   "dependencies": {
-    "pdfjs-dist": "^4.0.0"
+    "pdfjs-dist": "^4.10.38"
   }
 }
