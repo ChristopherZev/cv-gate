@@ -1,0 +1,9 @@
+{
+  "test": true,
+  "name": "R5: weekly Business Control should fail",
+  "cvText": "Ran weekly Business Control review meetings and reporting cycles.",
+  "cvHtml": "",
+  "cvMd": "# Alex Morgan\n\n#### FinanceCo \u2014 Senior TPM (2021 to Present)\n\n- Ran the program's operating rhythm: two weekly cross-team meetings with a weekly management summary, and a weekly workstream-update cadence, and a Business Control monthly.\n",
+  "expectRule": "R5",
+  "description": "weekly is not paired with Business Control in cv.md \u2014 only monthly is"
+}

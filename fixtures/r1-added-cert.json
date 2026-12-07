@@ -1,0 +1,9 @@
+{
+  "test": true,
+  "name": "R1: added certification should fail",
+  "cvText": "Certifications: PMP Professional · Certified ScrumMaster",
+  "cvHtml": "<div>PMP Professional · Certified ScrumMaster</div>",
+  "cvMd": "#### Certifications\n\nCertified ScrumMaster (CSM) · Product Management Certificate (PMC)\n",
+  "expectRule": "R1",
+  "description": "PMP Professional is not in cv.md certifications — R1 should catch it"
+}

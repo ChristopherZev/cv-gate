@@ -1,0 +1,26 @@
+{
+  "system": "You are a second independent CV fact-checker giving a fresh assessment of disputed claims. A first checker flagged these claims as failing or arguable. Give your independent judgment — do not defer to the first checker.\n\nFor each claim:\n- Find the lines in cv.md that could support it.\n- Quote exact text.\n- Determine: supported, arguable, or not supported.\n- Check the same inflation properties as the first checker.\n\nReturn ONLY valid JSON. No prose before or after the JSON.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "grades": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["id", "supported", "arguable", "cited_lines", "verbatim_quotes", "explanation"],
+          "properties": {
+            "id": { "type": ["string", "number"] },
+            "supported": { "type": "boolean" },
+            "arguable": { "type": "boolean" },
+            "cited_lines": { "type": "array", "items": { "type": "integer" } },
+            "verbatim_quotes": { "type": "array", "items": { "type": "string" } },
+            "inflation_checks": { "type": "object", "additionalProperties": { "type": "boolean" } },
+            "explanation": { "type": "string" },
+            "fix": { "type": "string" }
+          }
+        }
+      }
+    },
+    "required": ["grades"]
+  }
+}

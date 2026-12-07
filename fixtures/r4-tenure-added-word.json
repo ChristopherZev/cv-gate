@@ -1,0 +1,9 @@
+{
+  "test": true,
+  "name": "R4: tenure clause with invented domain",
+  "cvText": "7+ years driving cybersecurity programs and AI security delivery.",
+  "cvHtml": "",
+  "cvMd": "# Jane Doe\n\nTechnical Program Manager with 7+ years of experience leading enterprise-scale AI programs, infrastructure delivery, and platform transformation.\n",
+  "expectRule": "R4",
+  "description": "cybersecurity is not in cv.md tenure sentence"
+}

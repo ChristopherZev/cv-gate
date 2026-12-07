@@ -1,0 +1,10 @@
+{
+  "name": "cv-gate",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "CV antagonist gate — skill-local dependencies",
+  "dependencies": {
+    "pdfjs-dist": "^4.0.0"
+  }
+}

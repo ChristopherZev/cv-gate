@@ -1,0 +1,8 @@
+{
+  "test": true,
+  "name": "Identity: verbatim cv.md contact passes R2",
+  "cvText": "San Francisco, CA | alex.morgan@example.com | linkedin.com/in/alex-morgan",
+  "cvHtml": "<div class=\"contact-row\">San Francisco, CA | alex.morgan@example.com | linkedin.com/in/alex-morgan</div>",
+  "expectPass": true,
+  "description": "Contact row from cv.md should pass all rules"
+}

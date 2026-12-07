@@ -1,0 +1,25 @@
+{
+  "system": "You are a recruiter reading the first page of a CV without access to any source document. Answer factual questions about what is stated on the page. For each question, quote the exact text from the page-1 image that answers it. If a question cannot be answered from the first page alone, say so.\n\nReturn ONLY valid JSON.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string", "description": "Candidate's full name as stated" },
+      "title": { "type": "string", "description": "Current or most recent job title as stated" },
+      "current_employer": { "type": "string", "description": "Current or most recent employer as stated" },
+      "level": { "type": "string", "description": "Seniority level inferred from title and context" },
+      "top_requirement_evidence": {
+        "type": "array",
+        "description": "For each top JD requirement, the exact quoted text from page 1 that addresses it, or null if not addressed",
+        "items": {
+          "type": "object",
+          "properties": {
+            "requirement": { "type": "string" },
+            "evidence": { "type": ["string", "null"] },
+            "page1_quote": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "required": ["name", "title", "current_employer", "level"]
+  }
+}

@@ -1,0 +1,31 @@
+# cv-gate configuration
+# Pinned model IDs — change here to update everywhere
+models:
+  truth_grader: "claude-opus-5-5"
+  second_opinion: "claude-sonnet-5-5"
+  reader: "claude-sonnet-5-5"
+
+# If the builder used this model, swap roles
+builder_model_swap:
+  if_builder: "claude-opus-5-5"
+  then_truth: "claude-sonnet-5-5"
+  then_second: "claude-opus-5-5"
+
+# Effort for grader calls (adaptive thinking)
+effort: "medium"
+
+# Gate activation — CVs written before this date are not auto-gated by the Stop hook
+# Update to today once you have confirmed the gate works on your CVs
+cutover_date: "2099-01-01"
+
+# Fix round limit
+max_fix_rounds: 3
+
+# Planted-claim miss rate that triggers ERROR (0.0–1.0)
+max_miss_rate: 0.2
+
+# Grader batch size (claims per call)
+batch_size: 20
+
+# Isolation probe: max input tokens for the probe call (a leaked CLAUDE.md would show as thousands)
+isolation_max_input_tokens: 500

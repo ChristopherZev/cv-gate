@@ -1,0 +1,25 @@
+{
+  "system": "You are a job-match analyst. Map the top requirements from the job description to passed claims in the CV, or note honest gaps. Do not invent qualifications.\n\nReturn ONLY valid JSON.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "matches": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "jd_requirement": { "type": "string" },
+            "cv_claim": { "type": "string" },
+            "strength": { "enum": ["strong", "partial", "gap"] }
+          }
+        }
+      },
+      "gaps": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "JD requirements with no CV evidence"
+      }
+    },
+    "required": ["matches", "gaps"]
+  }
+}
